@@ -131,8 +131,15 @@ def run_backtest(
     strike_mode: StrikeMode | None = None,
     save_csv: bool = True,
     csv_output_dir: str | Path | None = None,
+    replay_all_days: bool = False,
 ) -> BacktestResult:
-    """Replay the latest trading date in `dataset` candle-by-candle."""
+    """Replay trading day(s) in `dataset` candle-by-candle.
+
+    When `replay_all_days=False` (default), replays only the latest trading day
+    (treating earlier days as indicator warmup).
+    When `replay_all_days=True`, replays every trading day after the first warmup day
+    (or all days if only 1 day exists), resetting daily limits at each session open.
+    """
     mode: StrikeMode = strike_mode or cfg["strategy"]["default_strike_mode"]
     bt_cfg = cfg["backtest"]
     fill_mode = bt_cfg.get("entry_fill_mode", "next_open")
@@ -161,151 +168,161 @@ def run_backtest(
             csv_path=None,
         )
 
-    # Backtest the latest trading day present in index_candles (earlier days serve as indicator warmup)
-    trading_date = dataset.index_candles["timestamp"].max().date()
-    day_timestamps = sorted(
-        dataset.index_candles.loc[
-            (dataset.index_candles["timestamp"].dt.date == trading_date)
-            & (dataset.index_candles["timestamp"].dt.time >= session_open_t),
-            "timestamp",
-        ].unique()
-    )
+    all_dates = sorted(dataset.index_candles["timestamp"].dt.date.unique())
+    if replay_all_days and len(all_dates) > 1:
+        replay_dates = all_dates[1:]  # keep first day strictly for EMA/RSI warmup
+    else:
+        replay_dates = [all_dates[-1]]
 
     trades: list[BacktestTrade] = []
     equity_rows: list[dict[str, object]] = []
-    open_pos: OpenPosition | None = None
-    pending_plan: TradePlan | None = None
-
-    trades_today = 0
-    realized_pnl_today = 0.0
+    total_realized_pnl = 0.0
     peak_equity = 0.0
 
-    for bar_ts in day_timestamps:
-        ts = pd.Timestamp(bar_ts)
-        # Candle stamped at `ts` closes at `ts + 1min`
-        as_of = ts + pd.Timedelta(minutes=1)
+    for trading_date in replay_dates:
+        day_timestamps = sorted(
+            dataset.index_candles.loc[
+                (dataset.index_candles["timestamp"].dt.date == trading_date)
+                & (dataset.index_candles["timestamp"].dt.time >= session_open_t),
+                "timestamp",
+            ].unique()
+        )
+        if not day_timestamps:
+            continue
 
-        # 1) Try to fill a pending signal from the previous closed bar at this bar's OPEN
-        if open_pos is None and pending_plan is not None:
-            opt_bar = _option_bar_at(dataset.option_chain, ts, pending_plan.strike, pending_plan.option_type)
-            if opt_bar is None:
-                pending_plan = None
-            else:
-                fill_open = float(opt_bar["open"])
-                if enforce_range:
-                    status, _ = evaluate_signal_expiry(pending_plan, fill_open, ts.to_pydatetime(), cfg)
+        open_pos: OpenPosition | None = None
+        pending_plan: TradePlan | None = None
+        trades_today = 0
+        realized_pnl_today = 0.0
+
+        for bar_ts in day_timestamps:
+            ts = pd.Timestamp(bar_ts)
+            # Candle stamped at `ts` closes at `ts + 1min`
+            as_of = ts + pd.Timedelta(minutes=1)
+
+            # 1) Try to fill a pending signal from the previous closed bar at this bar's OPEN
+            if open_pos is None and pending_plan is not None:
+                opt_bar = _option_bar_at(dataset.option_chain, ts, pending_plan.strike, pending_plan.option_type)
+                if opt_bar is None:
+                    pending_plan = None
                 else:
-                    status = "ACTIVE"
-                if status == "ACTIVE" and ts.time() < force_exit_t:
-                    open_pos = OpenPosition(
-                        symbol=pending_plan.symbol,
-                        direction=pending_plan.direction,
-                        option_type=pending_plan.option_type,
-                        strike=pending_plan.strike,
-                        strike_mode=pending_plan.strike_mode,
-                        entry_time=ts.to_pydatetime(),
-                        entry_price=pending_plan.signal_option_close,
-                        entry_fill_price=fill_open,
-                        lots=pending_plan.lots,
-                        lot_size=pending_plan.lot_size,
-                        quantity=pending_plan.quantity,
-                        stop_price=pending_plan.stop_price,
-                        target_price=pending_plan.target_price,
-                        signal_time=pending_plan.signal_time,
-                        entry_low=pending_plan.entry_low,
-                        entry_high=pending_plan.entry_high,
+                    fill_open = float(opt_bar["open"])
+                    if enforce_range:
+                        status, _ = evaluate_signal_expiry(pending_plan, fill_open, ts.to_pydatetime(), cfg)
+                    else:
+                        status = "ACTIVE"
+                    if status == "ACTIVE" and ts.time() < force_exit_t:
+                        open_pos = OpenPosition(
+                            symbol=pending_plan.symbol,
+                            direction=pending_plan.direction,
+                            option_type=pending_plan.option_type,
+                            strike=pending_plan.strike,
+                            strike_mode=pending_plan.strike_mode,
+                            entry_time=ts.to_pydatetime(),
+                            entry_price=pending_plan.signal_option_close,
+                            entry_fill_price=fill_open,
+                            lots=pending_plan.lots,
+                            lot_size=pending_plan.lot_size,
+                            quantity=pending_plan.quantity,
+                            stop_price=pending_plan.stop_price,
+                            target_price=pending_plan.target_price,
+                            signal_time=pending_plan.signal_time,
+                            entry_low=pending_plan.entry_low,
+                            entry_high=pending_plan.entry_high,
+                        )
+                        trades_today += 1
+                        pending_plan = None
+                    else:
+                        pending_plan = None
+
+            # 2) If a position is open, check exit alerts on this closed 1m bar (and latest closed 5m bar)
+            if open_pos is not None:
+                opt_bar = _option_bar_at(dataset.option_chain, ts, open_pos.strike, open_pos.option_type)
+                idx_closed = filter_closed_candles(dataset.index_candles, as_of, 1)
+                fut_closed = filter_closed_candles(dataset.futures_candles, as_of, 1)
+                _, fut_5m = enrich_1m_and_5m_indicators(idx_closed, fut_closed, cfg, as_of=as_of)
+                latest_5m = fut_5m.iloc[-1] if not fut_5m.empty else None
+
+                alert = check_exit_alert(open_pos, opt_bar, latest_5m, as_of.to_pydatetime(), cfg)
+                if alert is not None:
+                    trade = _close_position(
+                        trade_id=len(trades) + 1,
+                        pos=open_pos,
+                        exit_time=as_of,
+                        exit_price=alert.option_price,
+                        exit_reason=alert.reason,
+                        cfg=cfg,
                     )
-                    trades_today += 1
-                    pending_plan = None
-                else:
-                    pending_plan = None
+                    trades.append(trade)
+                    realized_pnl_today = round(realized_pnl_today + trade.net_pnl_inr, 2)
+                    total_realized_pnl = round(total_realized_pnl + trade.net_pnl_inr, 2)
+                    open_pos = None
 
-        # 2) If a position is open, check exit alerts on this closed 1m bar (and latest closed 5m bar)
-        if open_pos is not None:
-            opt_bar = _option_bar_at(dataset.option_chain, ts, open_pos.strike, open_pos.option_type)
-            idx_closed = filter_closed_candles(dataset.index_candles, as_of, 1)
-            fut_closed = filter_closed_candles(dataset.futures_candles, as_of, 1)
-            _, fut_5m = enrich_1m_and_5m_indicators(idx_closed, fut_closed, cfg, as_of=as_of)
-            latest_5m = fut_5m.iloc[-1] if not fut_5m.empty else None
-
-            alert = check_exit_alert(open_pos, opt_bar, latest_5m, as_of.to_pydatetime(), cfg)
-            if alert is not None:
-                trade = _close_position(
-                    trade_id=len(trades) + 1,
-                    pos=open_pos,
-                    exit_time=as_of,
-                    exit_price=alert.option_price,
-                    exit_reason=alert.reason,
+            # 3) If flat and no pending signal, evaluate closed-candle signal at `as_of`
+            if open_pos is None and pending_plan is None:
+                sig = evaluate_signal(
+                    dataset=dataset,
+                    as_of=as_of,
                     cfg=cfg,
+                    strike_mode=mode,
+                    trades_today=trades_today,
+                    realized_pnl_today=realized_pnl_today,
+                    open_positions=0,
                 )
-                trades.append(trade)
-                realized_pnl_today = round(realized_pnl_today + trade.net_pnl_inr, 2)
-                open_pos = None
+                if sig.signal in ("CALL", "PUT") and sig.trade_plan is not None:
+                    if fill_mode == "signal_close":
+                        plan = sig.trade_plan
+                        open_pos = OpenPosition(
+                            symbol=plan.symbol,
+                            direction=plan.direction,
+                            option_type=plan.option_type,
+                            strike=plan.strike,
+                            strike_mode=plan.strike_mode,
+                            entry_time=as_of.to_pydatetime(),
+                            entry_price=plan.signal_option_close,
+                            entry_fill_price=plan.signal_option_close,
+                            lots=plan.lots,
+                            lot_size=plan.lot_size,
+                            quantity=plan.quantity,
+                            stop_price=plan.stop_price,
+                            target_price=plan.target_price,
+                            signal_time=plan.signal_time,
+                            entry_low=plan.entry_low,
+                            entry_high=plan.entry_high,
+                        )
+                        trades_today += 1
+                    else:
+                        pending_plan = sig.trade_plan
 
-        # 3) If flat and no pending signal, evaluate closed-candle signal at `as_of`
-        if open_pos is None and pending_plan is None:
-            sig = evaluate_signal(
-                dataset=dataset,
-                as_of=as_of,
-                cfg=cfg,
-                strike_mode=mode,
-                trades_today=trades_today,
-                realized_pnl_today=realized_pnl_today,
-                open_positions=0,
+            peak_equity = max(peak_equity, total_realized_pnl)
+            equity_rows.append(
+                {
+                    "timestamp": as_of,
+                    "equity_inr": total_realized_pnl,
+                    "drawdown_inr": round(peak_equity - total_realized_pnl, 2),
+                }
             )
-            if sig.signal in ("CALL", "PUT") and sig.trade_plan is not None:
-                if fill_mode == "signal_close":
-                    plan = sig.trade_plan
-                    open_pos = OpenPosition(
-                        symbol=plan.symbol,
-                        direction=plan.direction,
-                        option_type=plan.option_type,
-                        strike=plan.strike,
-                        strike_mode=plan.strike_mode,
-                        entry_time=as_of.to_pydatetime(),
-                        entry_price=plan.signal_option_close,
-                        entry_fill_price=plan.signal_option_close,
-                        lots=plan.lots,
-                        lot_size=plan.lot_size,
-                        quantity=plan.quantity,
-                        stop_price=plan.stop_price,
-                        target_price=plan.target_price,
-                        signal_time=plan.signal_time,
-                        entry_low=plan.entry_low,
-                        entry_high=plan.entry_high,
-                    )
-                    trades_today += 1
-                else:
-                    pending_plan = sig.trade_plan
 
-        peak_equity = max(peak_equity, realized_pnl_today)
-        equity_rows.append(
-            {
-                "timestamp": as_of,
-                "equity_inr": realized_pnl_today,
-                "drawdown_inr": round(peak_equity - realized_pnl_today, 2),
-            }
-        )
-
-    # Safety close if dataset ended before force_exit_time while position remained open
-    if open_pos is not None and day_timestamps:
-        last_ts = pd.Timestamp(day_timestamps[-1])
-        opt_bar = _option_bar_at(dataset.option_chain, last_ts, open_pos.strike, open_pos.option_type)
-        exit_px = float(opt_bar["close"]) if opt_bar is not None else open_pos.entry_fill_price
-        trade = _close_position(
-            trade_id=len(trades) + 1,
-            pos=open_pos,
-            exit_time=last_ts + pd.Timedelta(minutes=1),
-            exit_price=exit_px,
-            exit_reason="TIME_EXIT",
-            cfg=cfg,
-        )
-        trades.append(trade)
-        realized_pnl_today = round(realized_pnl_today + trade.net_pnl_inr, 2)
-        if equity_rows:
-            peak_equity = max(peak_equity, realized_pnl_today)
-            equity_rows[-1]["equity_inr"] = realized_pnl_today
-            equity_rows[-1]["drawdown_inr"] = round(peak_equity - realized_pnl_today, 2)
+        # Safety close if session ended before force_exit_time while position remained open
+        if open_pos is not None:
+            last_ts = pd.Timestamp(day_timestamps[-1])
+            opt_bar = _option_bar_at(dataset.option_chain, last_ts, open_pos.strike, open_pos.option_type)
+            exit_px = float(opt_bar["close"]) if opt_bar is not None else open_pos.entry_fill_price
+            trade = _close_position(
+                trade_id=len(trades) + 1,
+                pos=open_pos,
+                exit_time=last_ts + pd.Timedelta(minutes=1),
+                exit_price=exit_px,
+                exit_reason="TIME_EXIT",
+                cfg=cfg,
+            )
+            trades.append(trade)
+            realized_pnl_today = round(realized_pnl_today + trade.net_pnl_inr, 2)
+            total_realized_pnl = round(total_realized_pnl + trade.net_pnl_inr, 2)
+            if equity_rows:
+                peak_equity = max(peak_equity, total_realized_pnl)
+                equity_rows[-1]["equity_inr"] = total_realized_pnl
+                equity_rows[-1]["drawdown_inr"] = round(peak_equity - total_realized_pnl, 2)
 
     total_trades = len(trades)
     wins = sum(1 for t in trades if t.net_pnl_inr > 0)

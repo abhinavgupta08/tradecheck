@@ -13,7 +13,7 @@ def test_sample_data_has_all_required_scenarios_and_is_synthetic():
     cfg = load_config()
     src = SampleData()
     assert src.is_synthetic is True
-    expected = {"call_signal", "put_signal", "sideways", "false_breakout", "missing_data"}
+    expected = {"call_signal", "put_signal", "sideways", "false_breakout", "stop_loss_hit", "missing_data"}
     assert expected.issubset(set(src.list_scenarios()))
     assert expected.issubset(set(SCENARIOS.keys()))
 

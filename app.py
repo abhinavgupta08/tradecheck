@@ -19,7 +19,9 @@ from src.charts import (
 from src.config import get_instrument_config, load_config
 from src.data import SCENARIOS, CSVData, SampleData
 from src.indicators import enrich_1m_and_5m_indicators, filter_closed_candles
-from src.strategy import evaluate_signal
+from src.models import OpenPosition
+from src.risk import estimate_round_trip_costs
+from src.strategy import check_exit_alert, evaluate_signal
 
 st.set_page_config(
     page_title="TradeCheck — NIFTY & SENSEX Signal Analysis",
@@ -38,6 +40,20 @@ def _load_dataset(source_choice: str, symbol: str, scenario: str, csv_dir: str, 
     if source_choice == "SampleData":
         return SampleData().load_dataset(symbol, scenario, cfg)
     return CSVData(base_dir=csv_dir).load_dataset(symbol, scenario, cfg)
+
+
+@st.cache_data(show_spinner=False)
+def _run_cached_backtest(
+    source_choice: str,
+    symbol: str,
+    scenario: str,
+    csv_dir: str,
+    strike_mode: str,
+    replay_all_days: bool,
+    cfg: dict,
+):
+    ds = _load_dataset(source_choice, symbol, scenario, csv_dir, cfg)
+    return run_backtest(ds, cfg, strike_mode=strike_mode, save_csv=True, replay_all_days=replay_all_days)
 
 
 def _checks_dataframe(checks) -> pd.DataFrame:
@@ -190,8 +206,8 @@ def main() -> None:
         open_positions=int(open_positions),
     )
 
-    tab_signal, tab_charts, tab_backtest = st.tabs(
-        ["Signal & Checks", "Charts & OI Clues", "Backtest Replay"]
+    tab_signal, tab_charts, tab_exits, tab_backtest = st.tabs(
+        ["Signal & Checks", "Charts & OI Clues", "Exit Alerts", "Backtest Replay"]
     )
 
     # ---------------- TAB 1: SIGNAL & CHECKS ----------------
@@ -354,7 +370,123 @@ def main() -> None:
         )
         st.plotly_chart(fig_oi, use_container_width=True)
 
-    # ---------------- TAB 3: BACKTEST REPLAY ----------------
+    # ---------------- TAB 3: EXIT ALERTS ----------------
+    with tab_exits:
+        st.subheader("Manual Position Exit Alert Checker")
+        st.caption(
+            "Enter a position you placed manually (signal-only tool — never connects to a broker). "
+            "Scans strictly closed 1m option candles and complete 5m EMA candles up to the selected Evaluation Time."
+        )
+
+        idx_closed_ex = filter_closed_candles(dataset.index_candles, as_of_ts, 1)
+        fut_raw_ex = filter_closed_candles(dataset.futures_candles, as_of_ts, 1)
+        opt_closed_ex = filter_closed_candles(dataset.option_chain, as_of_ts, 1)
+        _, fut_5m_ex = enrich_1m_and_5m_indicators(idx_closed_ex, fut_raw_ex, cfg, as_of=as_of_ts)
+
+        available_strikes = sorted(opt_closed_ex["strike"].unique().tolist()) if not opt_closed_ex.empty else []
+        if not available_strikes:
+            st.warning("No closed option chain candles available up to the selected evaluation time.")
+        else:
+            def_dir = result.trade_plan.direction if result.trade_plan else "CALL"
+            def_strike = (
+                result.trade_plan.strike
+                if (result.trade_plan and result.trade_plan.strike in available_strikes)
+                else available_strikes[len(available_strikes) // 2]
+            )
+            def_entry_px = float(result.trade_plan.signal_option_close) if result.trade_plan else float(inst_cfg.get("sample_atm_premium", 95.0))
+            def_lots = int(result.trade_plan.lots) if (result.trade_plan and result.trade_plan.lots > 0) else 1
+
+            ec1, ec2, ec3, ec4, ec5 = st.columns(5)
+            ex_dir = ec1.selectbox("Direction", ["CALL", "PUT"], index=0 if def_dir == "CALL" else 1, key="ex_dir")
+            ex_opt_type = "CE" if ex_dir == "CALL" else "PE"
+            ex_strike = ec2.selectbox("Strike", available_strikes, index=available_strikes.index(def_strike), key="ex_strike")
+            ex_entry_px = ec3.number_input("Entry Premium (Rs)", min_value=0.05, value=def_entry_px, step=0.5, key="ex_px")
+            ex_lots = ec4.number_input("Lots", min_value=1, max_value=20, value=def_lots, step=1, key="ex_lots")
+
+            stop_pct = float(cfg["trade_plan"]["stop_loss_pct"])
+            rr_ratio = float(cfg["trade_plan"]["reward_risk_ratio"])
+            ex_risk_u = round(ex_entry_px * stop_pct, 2)
+            ex_stop = round(max(0.05, ex_entry_px - ex_risk_u), 2)
+            ex_target = round(ex_entry_px + ex_risk_u * rr_ratio, 2)
+            ex_qty = int(ex_lots) * int(inst_cfg["lot_size"])
+
+            entry_time_choices = [t.strftime("%H:%M") for t in day_bar_starts if pd.Timestamp(t) < as_of_ts]
+            if not entry_time_choices:
+                entry_time_choices = [selected_label]
+            ex_entry_label = ec5.selectbox(
+                "Entry Bar (IST)",
+                entry_time_choices,
+                index=max(0, min(len(entry_time_choices) - 1, 19)),
+                key="ex_entry_time",
+            )
+            ex_entry_ts = pd.Timestamp(f"{trading_date} {ex_entry_label}", tz=cfg["app"]["timezone"])
+
+            sim_pos = OpenPosition(
+                symbol=symbol,
+                direction=ex_dir,
+                option_type=ex_opt_type,
+                strike=int(ex_strike),
+                strike_mode=strike_mode,
+                entry_time=ex_entry_ts.to_pydatetime(),
+                entry_price=ex_entry_px,
+                entry_fill_price=ex_entry_px,
+                lots=int(ex_lots),
+                lot_size=int(inst_cfg["lot_size"]),
+                quantity=ex_qty,
+                stop_price=ex_stop,
+                target_price=ex_target,
+                signal_time=ex_entry_ts.to_pydatetime(),
+                entry_low=round(ex_entry_px * (1 - float(cfg["trade_plan"]["entry_range_below_pct"])), 2),
+                entry_high=round(ex_entry_px * (1 + float(cfg["trade_plan"]["entry_range_above_pct"])), 2),
+            )
+
+            # Check closed option bars strictly from entry_ts up to as_of_ts
+            pos_bars = opt_closed_ex.loc[
+                (opt_closed_ex["strike"] == int(ex_strike))
+                & (opt_closed_ex["option_type"] == ex_opt_type)
+                & (opt_closed_ex["timestamp"] >= ex_entry_ts)
+            ].sort_values("timestamp")
+
+            triggered_alert = None
+            for _, row in pos_bars.iterrows():
+                bar_close_ts = pd.Timestamp(row["timestamp"]) + pd.Timedelta(minutes=1)
+                bars_5m_to_t = fut_5m_ex.loc[
+                    (fut_5m_ex["timestamp"] + pd.Timedelta(minutes=int(cfg["indicators"]["direction_timeframe_minutes"]))) <= bar_close_ts
+                ]
+                latest_5m_t = bars_5m_to_t.iloc[-1] if not bars_5m_to_t.empty else None
+                alert = check_exit_alert(sim_pos, row, latest_5m_t, bar_close_ts.to_pydatetime(), cfg)
+                if alert is not None:
+                    triggered_alert = alert
+                    break
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Stop Level", f"Rs {ex_stop:.2f}")
+            m2.metric(f"Target Level ({rr_ratio:g}R)", f"Rs {ex_target:.2f}")
+            m3.metric("Quantity", f"{ex_qty} ({ex_lots} lot)")
+            if not pos_bars.empty:
+                curr_px = float(pos_bars.iloc[-1]["close"])
+                ref_px = triggered_alert.option_price if triggered_alert else curr_px
+                gross = (ref_px - ex_entry_px) * ex_qty
+                ch, sl = estimate_round_trip_costs(ex_entry_px, ref_px, ex_qty, cfg)
+                est_net = gross - ch - sl
+                m4.metric("Est. Net P&L (after costs)", f"Rs {est_net:,.2f}", delta=f"Gross Rs {gross:,.2f}")
+            else:
+                m4.metric("Est. Net P&L (after costs)", "No bars yet")
+
+            if triggered_alert is not None:
+                st.error(
+                    f"🔔 **EXIT ALERT: {triggered_alert.reason}** at `{triggered_alert.triggered_at.strftime('%H:%M')} IST` "
+                    f"(Ref price: `Rs {triggered_alert.option_price:.2f}`) — {triggered_alert.detail}"
+                )
+            elif pos_bars.empty:
+                st.info("No closed option candles at or after the chosen entry bar yet. Move the Evaluation Time slider forward.")
+            else:
+                st.success(
+                    f"**HOLD / NO EXIT ALERT** as of `{selected_label} IST` — "
+                    f"Latest closed `{ex_strike} {ex_opt_type}` close is `Rs {float(pos_bars.iloc[-1]['close']):.2f}`."
+                )
+
+    # ---------------- TAB 4: BACKTEST REPLAY ----------------
     with tab_backtest:
         st.subheader("Candle-by-Candle Backtest Replay")
         st.caption(
@@ -362,7 +494,11 @@ def main() -> None:
             "If stop and target hit in the same 1m candle, STOP is assumed first."
         )
 
-        bt = run_backtest(dataset, cfg, strike_mode=strike_mode, save_csv=True)
+        replay_all_days = st.checkbox(
+            "Replay all trading days after first warmup day (for multi-day CSV datasets)",
+            value=False,
+        )
+        bt = _run_cached_backtest(source_choice, symbol, scenario, csv_dir, strike_mode, replay_all_days, cfg)
         if bt.is_synthetic:
             st.warning("Backtest results below are measured on **SYNTHETIC** sample data and do not reflect live market performance.")
 

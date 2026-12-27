@@ -104,3 +104,83 @@ def test_backtest_scenarios_and_csv_export(tmp_path: Path):
     ds_miss = SampleData().load_dataset("NIFTY", "missing_data", cfg)
     bt_miss = run_backtest(ds_miss, cfg, save_csv=False)
     assert bt_miss.total_trades == 0
+
+
+def test_stop_loss_hit_scenario_records_stop_and_drawdown():
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "stop_loss_hit", cfg)
+    bt = run_backtest(ds, cfg, save_csv=False)
+    assert bt.total_trades >= 1
+    assert bt.exit_reason_counts.get("STOP", 0) >= 1
+    assert bt.net_pnl_inr < 0.0
+    assert bt.max_drawdown_inr > 0.0
+    # Worst-case trade loss should stay near or within the Rs 1000 cap (+ tiny open gap tolerance if any)
+    assert all(t.net_pnl_inr >= -1150.0 for t in bt.trades)
+
+
+def test_exit_alert_target_and_put_ema_reversal():
+    cfg = load_config()
+    put_pos = OpenPosition(
+        symbol="NIFTY",
+        direction="PUT",
+        option_type="PE",
+        strike=24500,
+        strike_mode="ATM",
+        entry_time=datetime(2026, 12, 24, 9, 40, tzinfo=IST),
+        entry_price=95.0,
+        entry_fill_price=95.0,
+        lots=1,
+        lot_size=65,
+        quantity=65,
+        stop_price=83.6,
+        target_price=117.8,
+        signal_time=datetime(2026, 12, 24, 9, 39, tzinfo=IST),
+        entry_low=94.5,
+        entry_high=96.4,
+    )
+    target_bar = pd.Series({"open": 100.0, "high": 120.0, "low": 99.0, "close": 119.0})
+    alert_t = check_exit_alert(put_pos, target_bar, None, datetime(2026, 12, 24, 9, 45, tzinfo=IST), cfg)
+    assert alert_t is not None and alert_t.reason == "TARGET" and alert_t.option_price == 117.8
+
+    flat_bar = pd.Series({"open": 95.0, "high": 97.0, "low": 93.0, "close": 96.0})
+    bull_5m = pd.Series({"ema_fast": 24520.0, "ema_slow": 24500.0})
+    alert_rev = check_exit_alert(put_pos, flat_bar, bull_5m, datetime(2026, 12, 24, 9, 50, tzinfo=IST), cfg)
+    assert alert_rev is not None and alert_rev.reason == "EMA_REVERSAL"
+
+
+def test_multiday_backtest_resets_daily_state():
+    from dataclasses import replace
+
+    cfg = load_config()
+    ds_call = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    ds_put = SampleData().load_dataset("NIFTY", "put_signal", cfg)
+
+    # Build a clean 4-day dataset:
+    #   Day 1 (2026-12-23): neutral warmup
+    #   Day 2 (2026-12-24): call_signal  -> expects 1 CALL trade
+    #   Day 3 (2026-12-25): neutral warmup (from put_signal warmup)
+    #   Day 4 (2026-12-26): put_signal   -> expects 1 PUT trade
+    shift_2d = pd.Timedelta(days=2)
+
+    def _shift_df(df: pd.DataFrame, td: pd.Timedelta) -> pd.DataFrame:
+        out = df.copy()
+        out["timestamp"] = out["timestamp"] + td
+        return out
+
+    def _concat(a: pd.DataFrame, b: pd.DataFrame) -> pd.DataFrame:
+        return pd.concat([a, _shift_df(b, shift_2d)], ignore_index=True).sort_values("timestamp").reset_index(drop=True)
+
+    ds_4day = replace(
+        ds_call,
+        index_candles=_concat(ds_call.index_candles, ds_put.index_candles),
+        futures_candles=_concat(ds_call.futures_candles, ds_put.futures_candles),
+        option_chain=_concat(ds_call.option_chain, ds_put.option_chain),
+        vix_candles=_concat(ds_call.vix_candles, ds_put.vix_candles),
+    )
+
+    bt_single = run_backtest(ds_4day, cfg, save_csv=False, replay_all_days=False)
+    bt_multi = run_backtest(ds_4day, cfg, save_csv=False, replay_all_days=True)
+    assert bt_single.total_trades == 1
+    assert bt_single.trades[0].direction == "PUT"
+    assert bt_multi.total_trades == 2
+    assert {t.direction for t in bt_multi.trades} == {"CALL", "PUT"}

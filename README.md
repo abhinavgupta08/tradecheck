@@ -12,12 +12,15 @@ It inspects closed 1-minute and 5-minute candles, evaluates every rule transpare
 
 - **No broker connection required** — runs completely locally on synthetic `SampleData` or your own `CSVData`.
 - **Common read-only data interface** (`src/data/base.py`) so a read-only Kite data source can be added cleanly in Phase 2 without touching strategy logic.
-- **5 built-in synthetic scenarios** (clearly labelled **SYNTHETIC** on screen):
+- **6 built-in synthetic scenarios** (clearly labelled **SYNTHETIC** on screen):
   - `call_signal` — bullish breakout with volume, rising CE premium/OI, and PE OI support.
   - `put_signal` — bearish breakdown with volume, rising PE premium/OI, and CE OI buildup.
   - `sideways` — choppy range-bound session with low volume (`NO TRADE`).
   - `false_breakout` — weak first spike above ORH (filtered by volume & OI), followed by an overbought push (filtered by RSI > 70) before reversing sharply (`NO TRADE`).
+  - `stop_loss_hit` — valid CALL breakout entry that reverses sharply and hits the 12% `STOP` loss (demonstrates drawdown and losing trade costs).
   - `missing_data` — intentionally corrupted feed (NaN VIX, missing futures bars, missing strike OI, stale index feed) showing `NO TRADE` with reasons.
+- **Interactive Exit Alerts tab** — check `STOP`, `TARGET`, closed 5m EMA reversal, and `15:10` time exit alerts for a manual position strictly using closed candles up to the selected evaluation time.
+- **Candle-by-candle backtest replay** (single-day default or multi-day replay checkbox for multi-day CSVs) with CSV export to `outputs/`.
 - **All thresholds in `config.yaml`** (lot size, expiry day, RSI/EMA/VWAP/volume/VIX limits, stop/target, entry range, brokerage/taxes/slippage, risk limits, staleness limits).
 - **Strict closed-candle evaluation** (zero look-ahead bias, incomplete 5m candles are ignored).
 - **Candle-by-candle backtest replay** with CSV export to `outputs/`.

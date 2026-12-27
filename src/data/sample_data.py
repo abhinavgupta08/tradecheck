@@ -23,6 +23,7 @@ SCENARIOS: dict[str, str] = {
     "put_signal": "Bearish breakdown below ORL with volume, rising PE premium/OI & CE OI buildup.",
     "sideways": "Choppy range-bound session with weak volume and flat RSI (NO TRADE).",
     "false_breakout": "Weak first spike above ORH (fails volume/OI), then overbought push (fails RSI <= 70) before sharp reversal.",
+    "stop_loss_hit": "Valid CALL breakout entry that reverses sharply and triggers the 12% STOP loss exit.",
     "missing_data": "Intentionally corrupted feed: missing VIX, missing strike OI, and candle gaps (NO TRADE).",
 }
 
@@ -161,6 +162,22 @@ def _generate_day_spot_and_volume(
         for i in range(60, n_bars):
             deltas[i] = rng.normal(0.0, 0.16 * unit)
         vix = 15.2 + 0.35 * np.sin(t / 40.0)
+
+    elif scenario == "stop_loss_hit":
+        # Same healthy opening range & initial breakout as call_signal so a valid CALL triggers
+        for i in range(15):
+            deltas[i] = rng.normal(0.03 * unit, 0.14 * unit)
+        for i in range(15, 25):
+            deltas[i] = 0.42 * unit + rng.normal(0.0, 0.12 * unit)
+        # Sharp reversal right after fill -> triggers 12% STOP loss & demonstrates drawdown
+        for i in range(25, 55):
+            deltas[i] = -0.65 * unit + rng.normal(0.0, 0.14 * unit)
+        # Drift lower / choppy for the rest of the day
+        for i in range(55, n_bars):
+            deltas[i] = rng.normal(-0.02 * unit, 0.14 * unit)
+        volume[17:30] = vol_base * rng.uniform(1.85, 2.55, size=13)
+        volume[30:55] = vol_base * rng.uniform(1.4, 2.0, size=25)
+        vix = 14.2 + 0.3 * np.sin(t / 45.0)
 
     elif scenario == "missing_data":
         for i in range(15):
@@ -305,6 +322,21 @@ def _generate_option_chain(
                     oi_delta[27:36] = 15000.0
                     oi_delta[36:60] = -9000.0
                     oi += np.cumsum(oi_delta) + rng.normal(0, 600, n)
+            elif scenario == "stop_loss_hit":
+                if opt_type == "CE":
+                    # OI builds up during breakout (bars 10..26), then unwinds on reversal
+                    oi_delta = np.zeros(n)
+                    oi_delta[10:26] = 6500.0
+                    oi_delta[26:55] = -11000.0
+                    oi += np.cumsum(oi_delta) + rng.normal(0, 700, n)
+                    opt_vol[15:45] *= 2.0
+                else:
+                    # PE OI rises during initial breakout (supports CALL check 7), then drops sharply
+                    oi_delta = np.zeros(n)
+                    oi_delta[10:26] = 9500.0 if strike <= atm_center else 6000.0
+                    oi_delta[26:55] = -8000.0
+                    oi += np.cumsum(oi_delta) + rng.normal(0, 700, n)
+                    opt_vol[15:45] *= 1.8
             elif scenario == "missing_data":
                 oi += np.cumsum(np.where(t >= 10, 4500.0, 0.0)) + rng.normal(0, 900, n)
 
