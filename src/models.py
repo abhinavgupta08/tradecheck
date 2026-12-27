@@ -203,4 +203,5 @@ class BacktestResult:
     trades: list[BacktestTrade]
     equity_curve: pd.DataFrame
     exit_reason_counts: dict[str, int]
+    expired_signals: int = 0
     csv_path: str | None = None

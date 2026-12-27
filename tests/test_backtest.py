@@ -245,3 +245,100 @@ def test_backtest_gap_down_fills_exit_at_open_not_stop():
     assert t0.exit_reason == "STOP"
     assert t0.exit_price == gap_open
     assert t0.net_pnl_inr < first.net_pnl_inr
+
+
+def test_multiday_backtest_picks_expiry_per_trading_day():
+    from dataclasses import replace
+
+    cfg = load_config()
+    ds_call = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    ds_put = SampleData().load_dataset("NIFTY", "put_signal", cfg)
+    shift_2d = pd.Timedelta(days=2)
+
+    # Days 1-2 (2026-12-23..24) use expiry 2026-12-24; days 3-4 (2026-12-25..26) use expiry 2026-12-31
+    opt_call = ds_call.option_chain.copy()
+    opt_call["expiry"] = "2026-12-24"
+
+    opt_put_new = ds_put.option_chain.copy()
+    opt_put_new["timestamp"] = opt_put_new["timestamp"] + shift_2d
+    opt_put_new["expiry"] = "2026-12-31"
+
+    # Also drop stale/expired 2026-12-24 junk rows into day 4 to prove day 4 ignores expired contract
+    opt_put_stale = opt_put_new.copy()
+    opt_put_stale["expiry"] = "2026-12-24"
+    opt_put_stale["close"] = 999.0
+    opt_put_stale["oi"] = 1.0
+
+    def _concat_shift(a: pd.DataFrame, b: pd.DataFrame) -> pd.DataFrame:
+        bs = b.copy()
+        bs["timestamp"] = bs["timestamp"] + shift_2d
+        return pd.concat([a, bs], ignore_index=True).sort_values("timestamp").reset_index(drop=True)
+
+    ds_4day = replace(
+        ds_call,
+        index_candles=_concat_shift(ds_call.index_candles, ds_put.index_candles),
+        futures_candles=_concat_shift(ds_call.futures_candles, ds_put.futures_candles),
+        option_chain=pd.concat([opt_call, opt_put_new, opt_put_stale], ignore_index=True).sort_values("timestamp").reset_index(drop=True),
+        vix_candles=_concat_shift(ds_call.vix_candles, ds_put.vix_candles),
+    )
+
+    # Even if caller passes a single fixed selected_expiry="2026-12-24", multi-day mode picks per day
+    bt = run_backtest(ds_4day, cfg, save_csv=False, replay_all_days=True, selected_expiry="2026-12-24")
+    assert bt.total_trades == 2
+    by_dir = {t.direction: t.expiry for t in bt.trades}
+    assert by_dir["CALL"] == "2026-12-24"
+    assert by_dir["PUT"] == "2026-12-31"
+
+
+def test_backtest_updates_signal_tracker_while_position_is_open(monkeypatch):
+    import src.backtest as bt_mod
+
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    orig_tracker_cls = bt_mod.SignalTracker
+    call_times: list[pd.Timestamp] = []
+
+    class SpyTracker(orig_tracker_cls):
+        def step(self, *args, **kwargs):
+            as_of = kwargs.get("as_of") if "as_of" in kwargs else args[1]
+            call_times.append(pd.Timestamp(as_of))
+            return super().step(*args, **kwargs)
+
+    monkeypatch.setattr(bt_mod, "SignalTracker", SpyTracker)
+    bt = run_backtest(ds, cfg, save_csv=False)
+    assert bt.total_trades == 1
+    trade = bt.trades[0]
+
+    # Expect tracker.step was called on every bar during the open position interval too!
+    during_open = [
+        t for t in call_times if pd.Timestamp(trade.entry_time) < t < pd.Timestamp(trade.exit_time)
+    ]
+    assert len(during_open) >= 5, f"Expected tracker updates while position open, got {len(during_open)}"
+    # And all 375 session bars were observed by the tracker (identical to dashboard)
+    assert len(call_times) == 375
+
+
+def test_backtest_counts_expired_signals_before_entry():
+    from dataclasses import replace
+
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    base_bt = run_backtest(ds, cfg, save_csv=False)
+    assert base_bt.total_trades == 1
+    first = base_bt.trades[0]
+
+    # Push the entry bar's OPEN far above entry_high so the first queued signal expires before entry
+    entry_bar_ts = pd.Timestamp(first.entry_time)
+    opt_mod = ds.option_chain.copy()
+    mask = (
+        (opt_mod["timestamp"] == entry_bar_ts)
+        & (opt_mod["strike"] == first.strike)
+        & (opt_mod["option_type"] == first.option_type)
+    )
+    opt_mod.loc[mask, "open"] = round(first.entry_price * 1.15, 2)
+    opt_mod.loc[mask, "high"] = round(first.entry_price * 1.16, 2)
+    opt_mod.loc[mask, "close"] = round(first.entry_price * 1.15, 2)
+
+    bt = run_backtest(replace(ds, option_chain=opt_mod), cfg, save_csv=False)
+    assert bt.expired_signals >= 1
+    assert bt.total_trades == 0

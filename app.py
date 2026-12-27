@@ -26,6 +26,7 @@ from src.strategy import (
     check_exit_alert,
     filter_option_chain_by_expiry,
     list_available_expiries,
+    pick_default_expiry,
 )
 
 st.set_page_config(
@@ -268,15 +269,22 @@ def main() -> None:
 
     # Resolve available option expiries for the selected dataset (never mix expiries)
     available_expiries = list_available_expiries(dataset.option_chain)
+    default_expiry = pick_default_expiry(available_expiries, trading_date)
     with st.sidebar:
         st.divider()
         st.subheader("Option Expiry")
-        if available_expiries:
+        if available_expiries and default_expiry is not None:
             selected_expiry = st.selectbox(
                 "Contract Expiry",
                 available_expiries,
-                index=0,
-                help="Only this expiry is used for checks, charts, exit alerts, and backtesting.",
+                index=available_expiries.index(default_expiry),
+                help="Defaults to the earliest expiry on or after the evaluation date. Only this expiry is used.",
+            )
+        elif available_expiries:
+            selected_expiry = None
+            st.error(
+                f"No option expiry on or after `{trading_date}` "
+                f"(available: {', '.join(available_expiries)}) — NO TRADE."
             )
         else:
             selected_expiry = None
@@ -609,22 +617,30 @@ def main() -> None:
             "Replay all trading days after first warmup day (for multi-day CSV datasets)",
             value=False,
         )
+        bt_expiry = None if replay_all_days else selected_expiry
+        if replay_all_days:
+            st.caption("Multi-day mode chooses the earliest expiry on or after each trading day separately.")
         bt = _run_cached_backtest(
-            source_choice, symbol, scenario, csv_dir, strike_mode, replay_all_days, selected_expiry, cfg
+            source_choice, symbol, scenario, csv_dir, strike_mode, replay_all_days, bt_expiry, cfg
         )
         if bt.is_synthetic:
             st.warning("Backtest results below are measured on **SYNTHETIC** sample data and do not reflect live market performance.")
 
-        b1, b2, b3, b4, b5 = st.columns(5)
+        b1, b2, b3, b4, b5, b6 = st.columns(6)
         b1.metric("Trades", bt.total_trades)
         b2.metric(
+            "Expired Signals",
+            bt.expired_signals,
+            help="Queued signals that expired (price moved outside entry range or timed out) before entry.",
+        )
+        b3.metric(
             "Measured Win Rate",
             f"{bt.win_rate_pct:.1f}% (n={bt.total_trades})" if bt.win_rate_pct is not None else "N/A (0 trades)",
             help="Measured strictly from this backtest sample — NOT a future probability guarantee.",
         )
-        b3.metric("Net P&L (After Costs)", f"Rs {bt.net_pnl_inr:,.2f}")
-        b4.metric("Max Drawdown", f"Rs {bt.max_drawdown_inr:,.2f}")
-        b5.metric("Charges + Slippage", f"Rs {bt.total_charges_inr + bt.total_slippage_inr:,.2f}")
+        b4.metric("Net P&L (After Costs)", f"Rs {bt.net_pnl_inr:,.2f}")
+        b5.metric("Max Drawdown", f"Rs {bt.max_drawdown_inr:,.2f}")
+        b6.metric("Charges + Slippage", f"Rs {bt.total_charges_inr + bt.total_slippage_inr:,.2f}")
 
         st.plotly_chart(build_equity_curve_chart(bt.equity_curve), use_container_width=True)
 

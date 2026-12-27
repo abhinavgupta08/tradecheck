@@ -177,6 +177,7 @@ def run_backtest(
             trades=[],
             equity_curve=pd.DataFrame(columns=["timestamp", "equity_inr", "drawdown_inr"]),
             exit_reason_counts={},
+            expired_signals=0,
             csv_path=None,
         )
 
@@ -190,6 +191,7 @@ def run_backtest(
     equity_rows: list[dict[str, object]] = []
     total_realized_pnl = 0.0
     peak_equity = 0.0
+    expired_signals = 0
 
     for trading_date in replay_dates:
         day_timestamps = sorted(
@@ -209,9 +211,10 @@ def run_backtest(
         trades_today = 0
         realized_pnl_today = 0.0
 
-        # Resolve single expiry for this trading day so fills/exits never mix expiries
+        # In multi-day backtests, always choose the earliest expiry >= each trading_date separately
+        day_expiry_arg = None if replay_all_days else selected_expiry
         day_opt_filtered, day_expiry, _ = filter_option_chain_by_expiry(
-            dataset.option_chain, selected_expiry, trading_date
+            dataset.option_chain, day_expiry_arg, trading_date
         )
 
         for bar_ts in day_timestamps:
@@ -229,6 +232,7 @@ def run_backtest(
                     expiry=pending_plan.expiry or (day_expiry or ""),
                 )
                 if opt_bar is None:
+                    expired_signals += 1
                     pending_plan = None
                 else:
                     fill_open = float(opt_bar["open"])
@@ -268,6 +272,8 @@ def run_backtest(
                         trades_today += 1
                         pending_plan = None
                     else:
+                        if status == "EXPIRED" or ts.time() >= force_exit_t:
+                            expired_signals += 1
                         pending_plan = None
 
             # 2) If a position is open, check exit alerts on this closed 1m bar (and latest closed 5m bar)
@@ -299,49 +305,52 @@ def run_backtest(
                     total_realized_pnl = round(total_realized_pnl + trade.net_pnl_inr, 2)
                     open_pos = None
 
-            # 3) If flat and no pending signal, evaluate closed-candle signal through SignalTracker (locks first signal)
-            if open_pos is None and pending_plan is None:
-                sig = tracker.step(
-                    dataset=dataset,
-                    as_of=as_of,
-                    cfg=cfg,
-                    strike_mode=mode,
-                    trades_today=trades_today,
-                    realized_pnl_today=realized_pnl_today,
-                    open_positions=0,
-                    selected_expiry=selected_expiry,
-                )
-                if (
-                    sig.signal in ("CALL", "PUT")
-                    and sig.signal_status == "ACTIVE"
-                    and sig.trade_plan is not None
-                    and sig.trade_plan.signal_time != last_queued_signal_time
-                ):
-                    plan = sig.trade_plan
-                    last_queued_signal_time = plan.signal_time
-                    if fill_mode == "signal_close":
-                        open_pos = OpenPosition(
-                            symbol=plan.symbol,
-                            direction=plan.direction,
-                            option_type=plan.option_type,
-                            strike=plan.strike,
-                            strike_mode=plan.strike_mode,
-                            entry_time=as_of.to_pydatetime(),
-                            entry_price=plan.signal_option_close,
-                            entry_fill_price=plan.signal_option_close,
-                            lots=plan.lots,
-                            lot_size=plan.lot_size,
-                            quantity=plan.quantity,
-                            stop_price=plan.stop_price,
-                            target_price=plan.target_price,
-                            signal_time=plan.signal_time,
-                            entry_low=plan.entry_low,
-                            entry_high=plan.entry_high,
-                            expiry=plan.expiry,
-                        )
-                        trades_today += 1
-                    else:
-                        pending_plan = plan
+            # 3) Always keep updating SignalTracker on every closed bar (matches dashboard),
+            #    using open_positions=0 so an open trade doesn't artificially reset rule cooldown.
+            #    Only queue/open a new trade when flat and no signal is already pending.
+            sig = tracker.step(
+                dataset=dataset,
+                as_of=as_of,
+                cfg=cfg,
+                strike_mode=mode,
+                trades_today=trades_today,
+                realized_pnl_today=realized_pnl_today,
+                open_positions=0,
+                selected_expiry=day_expiry_arg,
+            )
+            if (
+                open_pos is None
+                and pending_plan is None
+                and sig.signal in ("CALL", "PUT")
+                and sig.signal_status == "ACTIVE"
+                and sig.trade_plan is not None
+                and sig.trade_plan.signal_time != last_queued_signal_time
+            ):
+                plan = sig.trade_plan
+                last_queued_signal_time = plan.signal_time
+                if fill_mode == "signal_close":
+                    open_pos = OpenPosition(
+                        symbol=plan.symbol,
+                        direction=plan.direction,
+                        option_type=plan.option_type,
+                        strike=plan.strike,
+                        strike_mode=plan.strike_mode,
+                        entry_time=as_of.to_pydatetime(),
+                        entry_price=plan.signal_option_close,
+                        entry_fill_price=plan.signal_option_close,
+                        lots=plan.lots,
+                        lot_size=plan.lot_size,
+                        quantity=plan.quantity,
+                        stop_price=plan.stop_price,
+                        target_price=plan.target_price,
+                        signal_time=plan.signal_time,
+                        entry_low=plan.entry_low,
+                        entry_high=plan.entry_high,
+                        expiry=plan.expiry,
+                    )
+                    trades_today += 1
+                else:
+                    pending_plan = plan
 
             peak_equity = max(peak_equity, total_realized_pnl)
             equity_rows.append(
@@ -351,6 +360,11 @@ def run_backtest(
                     "drawdown_inr": round(peak_equity - total_realized_pnl, 2),
                 }
             )
+
+        # Count any queued signal that never filled before session end as expired
+        if pending_plan is not None:
+            expired_signals += 1
+            pending_plan = None
 
         # Safety close if session ended before force_exit_time while position remained open
         if open_pos is not None:
@@ -428,5 +442,6 @@ def run_backtest(
         trades=trades,
         equity_curve=equity_df,
         exit_reason_counts=exit_counts,
+        expired_signals=expired_signals,
         csv_path=csv_path_str,
     )

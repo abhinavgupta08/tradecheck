@@ -10,7 +10,13 @@ import pytest
 
 from src.config import load_config
 from src.data import SampleData
-from src.strategy import SignalTracker, evaluate_signal, evaluate_signal_expiry, select_strikes
+from src.strategy import (
+    SignalTracker,
+    evaluate_signal,
+    evaluate_signal_expiry,
+    pick_default_expiry,
+    select_strikes,
+)
 
 
 def _find_signal_time(dataset, cfg, target_signal: str, strike_mode: str = "ATM") -> pd.Timestamp | None:
@@ -313,3 +319,11 @@ def test_multiple_expiries_are_never_mixed():
     assert filtered.selected_expiry == near_exp
     assert filtered.trade_plan.expiry == near_exp
     assert filtered.trade_plan.signal_option_close == base.trade_plan.signal_option_close
+
+
+def test_pick_default_expiry_uses_earliest_on_or_after_eval_date():
+    expiries = ["2026-12-17", "2026-12-24", "2026-12-31"]
+    assert pick_default_expiry(expiries, pd.Timestamp("2026-12-24").date()) == "2026-12-24"
+    assert pick_default_expiry(expiries, pd.Timestamp("2026-12-25").date()) == "2026-12-31"
+    assert pick_default_expiry(expiries, pd.Timestamp("2027-01-05").date()) is None
+    assert pick_default_expiry([], pd.Timestamp("2026-12-24").date()) is None

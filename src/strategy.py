@@ -82,6 +82,15 @@ def list_available_expiries(option_chain: pd.DataFrame) -> list[str]:
     return sorted(vals.unique().tolist())
 
 
+def pick_default_expiry(available_expiries: list[str], trading_date: object) -> str | None:
+    """Return the earliest expiry on or after `trading_date`, or None if none exist."""
+    if not available_expiries:
+        return None
+    trade_iso = trading_date.isoformat() if hasattr(trading_date, "isoformat") else str(trading_date)
+    upcoming = sorted(e for e in available_expiries if e >= trade_iso)
+    return upcoming[0] if upcoming else None
+
+
 def filter_option_chain_by_expiry(
     option_chain: pd.DataFrame,
     selected_expiry: str | None,
@@ -115,11 +124,10 @@ def filter_option_chain_by_expiry(
         return sub, exp, None
 
     # Default cleanly to the earliest expiry on or after trading_date
-    trade_iso = trading_date.isoformat() if hasattr(trading_date, "isoformat") else str(trading_date)
-    upcoming = [e for e in available if e >= trade_iso]
-    if not upcoming:
+    chosen = pick_default_expiry(available, trading_date)
+    if chosen is None:
+        trade_iso = trading_date.isoformat() if hasattr(trading_date, "isoformat") else str(trading_date)
         return norm.iloc[0:0].copy(), None, f"No option expiry on or after {trade_iso} found (available: {available})."
-    chosen = upcoming[0]
     return norm.loc[norm["expiry"] == chosen].copy(), chosen, None
 
 
