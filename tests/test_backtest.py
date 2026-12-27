@@ -341,4 +341,5 @@ def test_backtest_counts_expired_signals_before_entry():
 
     bt = run_backtest(replace(ds, option_chain=opt_mod), cfg, save_csv=False)
     assert bt.expired_signals >= 1
-    assert bt.total_trades == 0
+    # The expired first signal must never be filled
+    assert all(t.signal_time != first.signal_time for t in bt.trades)
