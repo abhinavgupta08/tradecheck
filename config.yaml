@@ -1,0 +1,138 @@
+# NIFTY & SENSEX Intraday Option Buying Analysis Tool - Configuration
+# All strategy, timeframe, instrument, risk, cost, and data thresholds live here.
+# Candle timestamp convention: each timestamp is the candle START time (IST).
+# A 1m candle stamped 09:15 covers 09:15:00-09:15:59 and closes at 09:16:00.
+# A 5m candle stamped 09:15 covers 09:15:00-09:19:59 and closes at 09:20:00.
+
+app:
+  timezone: "Asia/Kolkata"
+  signal_only: true
+  default_symbol: "NIFTY"
+  default_scenario: "call_signal"
+  output_dir: "outputs"
+
+data:
+  # Maximum allowed age (in seconds) of the latest closed 1m candle relative to evaluation time
+  max_staleness_seconds: 120
+  # Default directory for CSVData loader
+  csv_dir: "data/csv"
+  # Sample data defaults
+  sample_trading_date: "2026-12-24"
+  sample_warmup_date: "2026-12-23"
+
+session:
+  market_open: "09:15"
+  market_close: "15:30"
+  opening_range_start: "09:15"
+  # End time is exclusive: 09:30 includes 1m candles 09:15 through 09:29
+  opening_range_end: "09:30"
+  entry_start: "09:30"
+  entry_end: "14:45"
+  force_exit_time: "15:10"
+
+instruments:
+  NIFTY:
+    display_name: "NIFTY 50"
+    lot_size: 65          # Verify against current NSE circular before live trading
+    strike_step: 50
+    expiry_day: "Tuesday" # Verify against current NSE circular before live trading
+    base_spot: 24500.0
+    base_vix: 13.8
+    sample_atm_premium: 95.0
+  SENSEX:
+    display_name: "BSE SENSEX"
+    lot_size: 20          # Verify against current BSE circular before live trading
+    strike_step: 100
+    expiry_day: "Thursday" # Verify against current BSE circular before live trading
+    base_spot: 80500.0
+    base_vix: 13.8
+    sample_atm_premium: 280.0
+
+indicators:
+  direction_timeframe_minutes: 5
+  entry_timeframe_minutes: 1
+  ema_fast: 9
+  ema_slow: 21
+  rsi_period: 14
+  volume_sma_period: 20
+  # When true, 1m volume average uses the PRIOR N closed candles (excluding current signal bar)
+  volume_sma_exclude_current: true
+  # Source for opening range high/low: "index" or "futures"
+  opening_range_source: "index"
+
+strategy:
+  # Check 3: 5m RSI(14) bounds
+  rsi_call_min: 50.0
+  rsi_call_max: 70.0
+  rsi_put_min: 30.0
+  rsi_put_max: 50.0
+  rsi_inclusive: true
+
+  # Check 5: 1m futures volume multiplier vs 20-candle average
+  min_volume_ratio: 1.5
+
+  # Checks 6 & 7: Lookback in minutes for option premium & OI comparison
+  oi_lookback_minutes: 5
+
+  # Check 8: India VIX must be strictly below this value
+  max_vix: 20.0
+
+  # Strike selection: "ATM" or "ITM1" (one step in-the-money)
+  default_strike_mode: "ATM"
+
+  # Require 5m EMA reversal exit check to use closed 5m candles only
+  exit_on_5m_ema_reversal: true
+
+trade_plan:
+  # Entry price range relative to signal option candle close
+  # entry_low  = close * (1 - entry_range_below_pct)
+  # entry_high = close * (1 + entry_range_above_pct)
+  entry_range_below_pct: 0.005  # 0.5% below close
+  entry_range_above_pct: 0.015  # 1.5% above close
+  # Expire signal if subsequent option close moves beyond entry_high (or outside range if configured)
+  expire_below_entry_low: true
+  # How many minutes a signal remains valid while price stays inside range (null = until breached or session end)
+  signal_validity_minutes: 5
+
+  # Stop loss as fraction of entry premium (0.12 = 12%)
+  stop_loss_pct: 0.12
+  # Target as multiple of risk (2.0 = 2R)
+  reward_risk_ratio: 2.0
+
+  # Reference price for stop/target sizing: "signal_close" or "entry_high"
+  risk_reference_price: "entry_high"
+
+risk:
+  max_loss_per_trade_inr: 1000.0
+  max_daily_loss_inr: 2000.0
+  max_trades_per_day: 3
+  max_open_positions: 1
+  # Never round up lots above what max_loss_per_trade_inr allows
+  max_lots_per_trade: 5
+
+costs:
+  # Brokerage per executed order (flat fee, INR) — 2 orders per round trip (buy + sell)
+  brokerage_per_order_inr: 20.0
+  # STT on sell side option premium (fraction, e.g., 0.001 = 0.1% on sell value; verify current rate)
+  stt_sell_pct: 0.001
+  # Exchange transaction charges on total turnover (buy + sell value, verify current NSE/BSE rate)
+  exchange_txn_pct: 0.0003503
+  # SEBI turnover charges per crore (Rs 10 per crore = 0.000001)
+  sebi_charges_pct: 0.000001
+  # Stamp duty on buy side value (0.003% = 0.00003)
+  stamp_duty_buy_pct: 0.00003
+  # GST on brokerage + exchange txn + SEBI charges (18%)
+  gst_pct: 0.18
+  # Slippage assumed per side (fraction of option premium, e.g., 0.005 = 0.5% per side)
+  slippage_pct_per_side: 0.005
+  # Minimum fixed slippage per unit per side (INR), e.g., 0.05 tick
+  min_slippage_per_unit_inr: 0.05
+
+backtest:
+  # If both stop and target occur inside the same 1m candle, assume stop was hit first
+  conservative_same_candle_stop: true
+  # Fill mode for entry: "signal_close" or "next_open"
+  # Using next_open simulates placing the trade at the open of the next 1m candle after signal close
+  entry_fill_mode: "next_open"
+  # Apply entry range check before entering on next candle
+  enforce_entry_range_on_fill: true

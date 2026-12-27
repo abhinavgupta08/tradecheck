@@ -1,0 +1,25 @@
+# Secrets and environment variables (NEVER commit API keys or tokens)
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Generated backtest outputs & local data
+outputs/
+*.log
+
+# Local CSV market data (keep sample templates if added explicitly)
+data/local/
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
