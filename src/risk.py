@@ -165,8 +165,9 @@ def check_account_risk(
     realized_pnl_today: float,
     open_positions: int,
     cfg: dict[str, Any],
+    proposed_trade_max_loss_inr: float = 0.0,
 ) -> tuple[bool, list[str]]:
-    """Verify session entry window, daily loss cap, max trades/day, and single open position."""
+    """Verify session entry window, daily loss cap (including proposed trade), max trades/day, and single open position."""
     session = cfg["session"]
     risk = cfg["risk"]
     failures: list[str] = []
@@ -189,9 +190,17 @@ def check_account_risk(
 
     max_daily_loss = float(risk["max_daily_loss_inr"])
     current_daily_loss = max(0.0, -realized_pnl_today)
+    trade_risk = max(0.0, float(proposed_trade_max_loss_inr))
+    projected_loss = round(current_daily_loss + trade_risk, 2)
     if current_daily_loss >= max_daily_loss:
         failures.append(
             f"Max daily loss reached (Rs {current_daily_loss:,.2f} / Rs {max_daily_loss:,.2f})."
+        )
+    elif trade_risk > 0.0 and projected_loss > max_daily_loss:
+        failures.append(
+            f"Projected daily loss Rs {projected_loss:,.2f} "
+            f"(realized loss Rs {current_daily_loss:,.2f} + trade max loss Rs {trade_risk:,.2f}) "
+            f"exceeds max daily loss Rs {max_daily_loss:,.2f}."
         )
 
     return len(failures) == 0, failures

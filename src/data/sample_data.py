@@ -229,6 +229,22 @@ def _option_price_curve(
     return np.maximum(premium, 5.0)
 
 
+def _nearest_expiry_date(trading_date_str: str, expiry_day_name: str) -> str:
+    """Return ISO date (YYYY-MM-DD) for the nearest weekly expiry on or after trading_date."""
+    day_map = {
+        "monday": 0,
+        "tuesday": 1,
+        "wednesday": 2,
+        "thursday": 3,
+        "friday": 4,
+    }
+    target_wd = day_map.get(expiry_day_name.strip().lower(), 1)
+    d = pd.Timestamp(trading_date_str).date()
+    days_ahead = (target_wd - d.weekday()) % 7
+    expiry_date = d + pd.Timedelta(days=days_ahead)
+    return expiry_date.isoformat()
+
+
 def _generate_option_chain(
     timestamps: pd.DatetimeIndex,
     spot_open: np.ndarray,
@@ -241,6 +257,7 @@ def _generate_option_chain(
     scenario: str,
     is_warmup: bool,
     rng: np.random.Generator,
+    expiry: str,
 ) -> pd.DataFrame:
     """Generate 1m option chain OHLC + volume + OI for strikes around ATM."""
     atm_center = int(round(base_spot / step) * step)
@@ -345,6 +362,7 @@ def _generate_option_chain(
                 pd.DataFrame(
                     {
                         "timestamp": timestamps,
+                        "expiry": expiry,
                         "strike": strike,
                         "option_type": opt_type,
                         "open": np.round(c_open, 2),
@@ -443,11 +461,13 @@ class SampleData(DataSource):
             }
         )
 
+        expiry_date = _nearest_expiry_date(trading_date, str(inst["expiry_day"]))
+
         opt_warmup = _generate_option_chain(
-            ts_warmup, w_o, w_h, w_l, w_c, base_spot, step, atm_base, scenario, True, rng
+            ts_warmup, w_o, w_h, w_l, w_c, base_spot, step, atm_base, scenario, True, rng, expiry=expiry_date
         )
         opt_today = _generate_option_chain(
-            ts_today, d_o, d_h, d_l, d_c, base_spot, step, atm_base, scenario, False, rng
+            ts_today, d_o, d_h, d_l, d_c, base_spot, step, atm_base, scenario, False, rng, expiry=expiry_date
         )
         options_df = pd.concat([opt_warmup, opt_today], ignore_index=True)
 

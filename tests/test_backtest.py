@@ -184,3 +184,64 @@ def test_multiday_backtest_resets_daily_state():
     assert bt_single.trades[0].direction == "PUT"
     assert bt_multi.total_trades == 2
     assert {t.direction for t in bt_multi.trades} == {"CALL", "PUT"}
+
+
+def test_gap_down_below_stop_exits_at_open_price():
+    cfg = load_config()
+    pos = OpenPosition(
+        symbol="NIFTY",
+        direction="CALL",
+        option_type="CE",
+        strike=24500,
+        strike_mode="ATM",
+        entry_time=datetime(2026, 12, 24, 9, 40, tzinfo=IST),
+        entry_price=95.0,
+        entry_fill_price=95.0,
+        lots=1,
+        lot_size=65,
+        quantity=65,
+        stop_price=83.6,
+        target_price=117.8,
+        signal_time=datetime(2026, 12, 24, 9, 39, tzinfo=IST),
+        entry_low=94.5,
+        entry_high=96.4,
+    )
+    # Candle gaps down below stop at OPEN (78.0 < 83.6) even though high later hits target!
+    gap_bar = pd.Series({"open": 78.0, "high": 120.0, "low": 76.0, "close": 85.0})
+    alert = check_exit_alert(pos, gap_bar, None, datetime(2026, 12, 24, 9, 41, tzinfo=IST), cfg)
+    assert alert is not None
+    assert alert.reason == "STOP"
+    assert alert.option_price == 78.0
+    assert "gap down" in alert.detail.lower()
+
+
+def test_backtest_gap_down_fills_exit_at_open_not_stop():
+    from dataclasses import replace
+
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "stop_loss_hit", cfg)
+    # First run normally to find exact entry bar & stop price
+    base_bt = run_backtest(ds, cfg, save_csv=False)
+    assert base_bt.total_trades == 1
+    first = base_bt.trades[0]
+
+    # Force a severe gap down on the bar immediately AFTER entry bar
+    gap_bar_ts = pd.Timestamp(first.entry_time) + pd.Timedelta(minutes=1)
+    gap_open = round(first.stop_price - 7.5, 2)
+    opt_mod = ds.option_chain.copy()
+    mask = (
+        (opt_mod["timestamp"] == gap_bar_ts)
+        & (opt_mod["strike"] == first.strike)
+        & (opt_mod["option_type"] == first.option_type)
+    )
+    opt_mod.loc[mask, "open"] = gap_open
+    opt_mod.loc[mask, "low"] = gap_open - 1.0
+    opt_mod.loc[mask, "high"] = first.stop_price + 2.0
+    opt_mod.loc[mask, "close"] = gap_open + 0.5
+
+    gap_bt = run_backtest(replace(ds, option_chain=opt_mod), cfg, save_csv=False)
+    assert gap_bt.total_trades >= 1
+    t0 = gap_bt.trades[0]
+    assert t0.exit_reason == "STOP"
+    assert t0.exit_price == gap_open
+    assert t0.net_pnl_inr < first.net_pnl_inr

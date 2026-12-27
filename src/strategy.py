@@ -9,6 +9,7 @@ HARD RULES enforced here:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Literal
 
@@ -67,6 +68,61 @@ def _latest_option_bar(
     return row
 
 
+def list_available_expiries(option_chain: pd.DataFrame) -> list[str]:
+    """Return sorted non-empty ISO expiry strings found in option_chain."""
+    if option_chain.empty or "expiry" not in option_chain.columns:
+        return []
+    vals = (
+        option_chain["expiry"]
+        .dropna()
+        .astype(str)
+        .str.strip()
+    )
+    vals = vals.loc[(vals != "") & (vals.str.lower() != "nan") & (vals.str.lower() != "none")]
+    return sorted(vals.unique().tolist())
+
+
+def filter_option_chain_by_expiry(
+    option_chain: pd.DataFrame,
+    selected_expiry: str | None,
+    trading_date: object,
+) -> tuple[pd.DataFrame, str | None, str | None]:
+    """Filter option_chain strictly to a single expiry.
+
+    Returns (filtered_df, active_expiry, error_reason).
+    Never mixes rows from different expiries; returns error_reason if expiry is missing.
+    """
+    if option_chain.empty:
+        return option_chain.copy(), selected_expiry, "No closed 1m option chain candles available."
+    if "expiry" not in option_chain.columns:
+        return option_chain.iloc[0:0].copy(), None, "Option chain is missing required 'expiry' column."
+
+    norm = option_chain.copy()
+    norm["expiry"] = norm["expiry"].where(norm["expiry"].notna(), "").astype(str).str.strip()
+    norm["expiry"] = norm["expiry"].replace({"nan": "", "None": ""})
+
+    available = sorted(e for e in norm["expiry"].unique().tolist() if e)
+    if not available:
+        return norm.iloc[0:0].copy(), None, "Option chain has no valid expiry values."
+
+    if selected_expiry is not None:
+        exp = str(selected_expiry).strip()
+        if not exp:
+            return norm.iloc[0:0].copy(), None, "Selected option expiry is empty/missing."
+        sub = norm.loc[norm["expiry"] == exp].copy()
+        if sub.empty:
+            return sub, exp, f"Selected option expiry '{exp}' is missing from option chain."
+        return sub, exp, None
+
+    # Default cleanly to the earliest expiry on or after trading_date
+    trade_iso = trading_date.isoformat() if hasattr(trading_date, "isoformat") else str(trading_date)
+    upcoming = [e for e in available if e >= trade_iso]
+    if not upcoming:
+        return norm.iloc[0:0].copy(), None, f"No option expiry on or after {trade_iso} found (available: {available})."
+    chosen = upcoming[0]
+    return norm.loc[norm["expiry"] == chosen].copy(), chosen, None
+
+
 def _build_trade_plan(
     symbol: str,
     direction: Literal["CALL", "PUT"],
@@ -76,6 +132,7 @@ def _build_trade_plan(
     option_close: float,
     signal_time: datetime,
     cfg: dict[str, Any],
+    expiry: str = "",
 ) -> TradePlan:
     """Construct trade plan with entry range, 12% stop, 2R target, and risk-capped lots."""
     inst = get_instrument_config(cfg, symbol)
@@ -121,6 +178,7 @@ def _build_trade_plan(
         expiry_day=str(inst["expiry_day"]),
         force_exit_time=str(cfg["session"]["force_exit_time"]),
         signal_time=signal_time,
+        expiry=expiry,
         status="ACTIVE" if risk_breakdown.passed else "NONE",
         status_reason=risk_breakdown.reason,
     )
@@ -168,6 +226,7 @@ def check_exit_alert(
     force_exit_t = pd.Timestamp(session["force_exit_time"]).time()
     conservative_stop = bool(cfg["backtest"].get("conservative_same_candle_stop", True))
 
+    bar_open = float(option_bar["open"]) if option_bar is not None and pd.notna(option_bar.get("open")) else None
     bar_high = float(option_bar["high"]) if option_bar is not None and pd.notna(option_bar["high"]) else None
     bar_low = float(option_bar["low"]) if option_bar is not None and pd.notna(option_bar["low"]) else None
     bar_close = float(option_bar["close"]) if option_bar is not None and pd.notna(option_bar["close"]) else None
@@ -175,26 +234,30 @@ def check_exit_alert(
     if bar_high is not None and bar_low is not None:
         hit_stop = bar_low <= position.stop_price
         hit_target = bar_high >= position.target_price
-        if hit_stop and hit_target:
-            if conservative_stop:
-                return ExitAlert(
-                    reason="STOP",
-                    triggered_at=eval_time,
-                    option_price=position.stop_price,
-                    detail="Both stop and target occurred in the same 1m candle; assuming STOP hit first.",
-                )
-            return ExitAlert(
-                reason="TARGET",
-                triggered_at=eval_time,
-                option_price=position.target_price,
-                detail="Target reached inside 1m candle.",
-            )
         if hit_stop:
+            is_gap_down = bar_open is not None and bar_open < position.stop_price
+            stop_exit_px = round(bar_open, 2) if is_gap_down else position.stop_price
+            if hit_target and not conservative_stop and not is_gap_down:
+                return ExitAlert(
+                    reason="TARGET",
+                    triggered_at=eval_time,
+                    option_price=position.target_price,
+                    detail="Target reached inside 1m candle.",
+                )
+            if is_gap_down:
+                detail = (
+                    f"Gap down below stop: 1m open Rs {bar_open:.2f} < stop Rs {position.stop_price:.2f}; "
+                    f"exiting at open Rs {stop_exit_px:.2f}."
+                )
+            elif hit_target:
+                detail = "Both stop and target occurred in the same 1m candle; assuming STOP hit first."
+            else:
+                detail = f"1m low Rs {bar_low:.2f} touched/broke stop Rs {position.stop_price:.2f}."
             return ExitAlert(
                 reason="STOP",
                 triggered_at=eval_time,
-                option_price=position.stop_price,
-                detail=f"1m low Rs {bar_low:.2f} touched/broke stop Rs {position.stop_price:.2f}.",
+                option_price=stop_exit_px,
+                detail=detail,
             )
         if hit_target:
             return ExitAlert(
@@ -258,6 +321,7 @@ def evaluate_signal(
     trades_today: int = 0,
     realized_pnl_today: float = 0.0,
     open_positions: int = 0,
+    selected_expiry: str | None = None,
 ) -> SignalResult:
     """Evaluate all CALL and PUT rules strictly using closed candles up to `as_of`."""
     inst = get_instrument_config(cfg, dataset.symbol)
@@ -294,10 +358,17 @@ def evaluate_signal(
         data_issues.append("No closed 1m index candles available.")
     if fut_1m_raw.empty:
         data_issues.append("No closed 1m futures candles available.")
-    if opt_1m.empty:
-        data_issues.append("No closed 1m option chain candles available.")
     if vix_1m.empty:
         data_issues.append("No closed India VIX data available.")
+
+    # Strict single-expiry filtering on option chain (prevents mixing expiries)
+    opt_1m, active_expiry, expiry_err = filter_option_chain_by_expiry(
+        opt_1m,
+        selected_expiry=selected_expiry,
+        trading_date=as_of_ts.date(),
+    )
+    if expiry_err is not None:
+        data_issues.append(expiry_err)
 
     # Stale timestamp checks
     latest_idx_ts = idx_1m["timestamp"].max() if not idx_1m.empty else None
@@ -446,26 +517,54 @@ def evaluate_signal(
         if missing_opt_labels:
             data_issues.append("Missing option data: " + ", ".join(missing_opt_labels[:6]) + ("..." if len(missing_opt_labels) > 6 else ""))
 
-    # Build account risk check
-    acct_ok, acct_failures = check_account_risk(
+    # Pre-build provisional trade plans to test 1-lot Rs 1000 cap AND remaining daily loss budget (Check 9)
+    call_plan: TradePlan | None = None
+    put_plan: TradePlan | None = None
+    if ce_now is not None and call_atm is not None and call_strike is not None:
+        call_plan = _build_trade_plan(
+            dataset.symbol,
+            "CALL",
+            call_atm,
+            call_strike,
+            mode,
+            float(ce_now["close"]),
+            as_of_ts.to_pydatetime(),
+            cfg,
+            expiry=active_expiry or "",
+        )
+    if pe_now is not None and put_atm is not None and put_strike is not None:
+        put_plan = _build_trade_plan(
+            dataset.symbol,
+            "PUT",
+            put_atm,
+            put_strike,
+            mode,
+            float(pe_now["close"]),
+            as_of_ts.to_pydatetime(),
+            cfg,
+            expiry=active_expiry or "",
+        )
+
+    # Check account risk SEPARATELY for CALL and PUT including each proposed trade's max loss
+    call_proposed_loss = call_plan.risk_breakdown.total_max_loss_inr if call_plan is not None else 0.0
+    put_proposed_loss = put_plan.risk_breakdown.total_max_loss_inr if put_plan is not None else 0.0
+
+    call_acct_ok, call_acct_failures = check_account_risk(
         as_of_ts.to_pydatetime(),
         trades_today=trades_today,
         realized_pnl_today=realized_pnl_today,
         open_positions=open_positions,
         cfg=cfg,
+        proposed_trade_max_loss_inr=call_proposed_loss,
     )
-
-    # Pre-build provisional trade plans to test 1-lot Rs 1000 cap (Check 9)
-    call_plan: TradePlan | None = None
-    put_plan: TradePlan | None = None
-    if ce_now is not None and call_atm is not None and call_strike is not None:
-        call_plan = _build_trade_plan(
-            dataset.symbol, "CALL", call_atm, call_strike, mode, float(ce_now["close"]), as_of_ts.to_pydatetime(), cfg
-        )
-    if pe_now is not None and put_atm is not None and put_strike is not None:
-        put_plan = _build_trade_plan(
-            dataset.symbol, "PUT", put_atm, put_strike, mode, float(pe_now["close"]), as_of_ts.to_pydatetime(), cfg
-        )
+    put_acct_ok, put_acct_failures = check_account_risk(
+        as_of_ts.to_pydatetime(),
+        trades_today=trades_today,
+        realized_pnl_today=realized_pnl_today,
+        open_positions=open_positions,
+        cfg=cfg,
+        proposed_trade_max_loss_inr=put_proposed_loss,
+    )
 
     # --- CALL CHECKS (1-9) ---
     rsi_c_min, rsi_c_max = float(strat["rsi_call_min"]), float(strat["rsi_call_max"])
@@ -491,8 +590,8 @@ def evaluate_signal(
         and float(pe_dn_now["oi"]) > float(pe_dn_prev["oi"])
     )
     c8 = vix_val is not None and vix_val < max_vix
-    call_risk_ok = acct_ok and (call_plan is not None and call_plan.risk_breakdown.passed)
-    call_risk_msgs = list(acct_failures)
+    call_risk_ok = call_acct_ok and (call_plan is not None and call_plan.risk_breakdown.passed)
+    call_risk_msgs = list(call_acct_failures)
     if call_plan is None:
         call_risk_msgs.append("Missing CE premium for lot sizing.")
     elif not call_plan.risk_breakdown.passed:
@@ -563,8 +662,8 @@ def evaluate_signal(
         and float(ce_up_now["oi"]) > float(ce_up_prev["oi"])
     )
     p8 = vix_val is not None and vix_val < max_vix
-    put_risk_ok = acct_ok and (put_plan is not None and put_plan.risk_breakdown.passed)
-    put_risk_msgs = list(acct_failures)
+    put_risk_ok = put_acct_ok and (put_plan is not None and put_plan.risk_breakdown.passed)
+    put_risk_msgs = list(put_acct_failures)
     if put_plan is None:
         put_risk_msgs.append("Missing PE premium for lot sizing.")
     elif not put_plan.risk_breakdown.passed:
@@ -660,6 +759,7 @@ def evaluate_signal(
             call_checks=call_checks,
             put_checks=put_checks,
             trade_plan=None,
+            selected_expiry=active_expiry,
             oi_volume_clues=oi_clues,
             snapshot=snapshot,
         )
@@ -680,6 +780,7 @@ def evaluate_signal(
             call_checks=call_checks,
             put_checks=put_checks,
             trade_plan=call_plan,
+            selected_expiry=active_expiry,
             oi_volume_clues=oi_clues,
             snapshot=snapshot,
         )
@@ -697,6 +798,7 @@ def evaluate_signal(
             call_checks=call_checks,
             put_checks=put_checks,
             trade_plan=put_plan,
+            selected_expiry=active_expiry,
             oi_volume_clues=oi_clues,
             snapshot=snapshot,
         )
@@ -720,6 +822,171 @@ def evaluate_signal(
         call_checks=call_checks,
         put_checks=put_checks,
         trade_plan=None,
+        selected_expiry=active_expiry,
         oi_volume_clues=oi_clues,
         snapshot=snapshot,
     )
+
+
+class SignalTracker:
+    """Locks the first valid signal until it expires and prevents re-signaling
+    the same direction until its conditions have failed at least once.
+
+    Guarantees:
+      - Strike, entry range, stop, target, and original signal_time stay frozen while ACTIVE.
+      - Once expired, keeps displaying the expired plan with status='EXPIRED'.
+      - Does NOT issue a new signal in the same direction until raw conditions fail >= 1 time.
+      - Uses strictly closed candles (zero look-ahead bias).
+    """
+
+    def __init__(self) -> None:
+        self.locked_plan: TradePlan | None = None
+        self.locked_status: Literal["ACTIVE", "EXPIRED", "NONE"] = "NONE"
+        self.cooldown_direction: Literal["CALL", "PUT"] | None = None
+        self.saw_failure_since_signal: bool = False
+
+    def reset(self) -> None:
+        self.locked_plan = None
+        self.locked_status = "NONE"
+        self.cooldown_direction = None
+        self.saw_failure_since_signal = False
+
+    def _current_option_close(
+        self,
+        dataset: MarketDataset,
+        as_of_ts: pd.Timestamp,
+        plan: TradePlan,
+        selected_expiry: str | None,
+    ) -> float | None:
+        opt_closed = filter_closed_candles(dataset.option_chain, as_of_ts, timeframe_minutes=1)
+        exp_to_use = plan.expiry or selected_expiry
+        opt_exp, _, err = filter_option_chain_by_expiry(opt_closed, exp_to_use, as_of_ts.date())
+        if err is not None or opt_exp.empty:
+            return None
+        target_ts = as_of_ts - pd.Timedelta(minutes=1)
+        bar = _latest_option_bar(opt_exp, plan.strike, plan.option_type, target_ts)
+        if bar is None:
+            return None
+        return float(bar["close"])
+
+    def step(
+        self,
+        dataset: MarketDataset,
+        as_of: pd.Timestamp,
+        cfg: dict[str, Any],
+        strike_mode: StrikeMode | None = None,
+        trades_today: int = 0,
+        realized_pnl_today: float = 0.0,
+        open_positions: int = 0,
+        selected_expiry: str | None = None,
+    ) -> SignalResult:
+        """Advance signal lock state by one closed-candle timestamp `as_of`."""
+        raw = evaluate_signal(
+            dataset=dataset,
+            as_of=as_of,
+            cfg=cfg,
+            strike_mode=strike_mode,
+            trades_today=trades_today,
+            realized_pnl_today=realized_pnl_today,
+            open_positions=open_positions,
+            selected_expiry=selected_expiry,
+        )
+
+        as_of_ts = pd.Timestamp(as_of)
+        if as_of_ts.tzinfo is None:
+            as_of_ts = as_of_ts.tz_localize(cfg["app"]["timezone"])
+        else:
+            as_of_ts = as_of_ts.tz_convert(cfg["app"]["timezone"])
+
+        raw_call_ok = (not raw.data_issues) and all(c.passed for c in raw.call_checks)
+        raw_put_ok = (not raw.data_issues) and all(c.passed for c in raw.put_checks)
+
+        # Track whether conditions for the locked/cooldown direction failed at least once
+        if self.cooldown_direction == "CALL" and not raw_call_ok:
+            self.saw_failure_since_signal = True
+            if self.locked_status != "ACTIVE":
+                self.cooldown_direction = None
+        elif self.cooldown_direction == "PUT" and not raw_put_ok:
+            self.saw_failure_since_signal = True
+            if self.locked_status != "ACTIVE":
+                self.cooldown_direction = None
+
+        # 1) If a locked signal is currently ACTIVE, keep its strike/entry/time frozen until expiry
+        if self.locked_plan is not None and self.locked_status == "ACTIVE":
+            curr_px = self._current_option_close(dataset, as_of_ts, self.locked_plan, selected_expiry)
+            if raw.data_issues:
+                expired_reason = "Data missing/stale: " + "; ".join(raw.data_issues[:2])
+                new_status = "EXPIRED"
+            elif curr_px is None:
+                expired_reason = f"Option data unavailable for locked strike {self.locked_plan.strike} {self.locked_plan.option_type}."
+                new_status = "EXPIRED"
+            else:
+                new_status, expired_reason = evaluate_signal_expiry(
+                    self.locked_plan, curr_px, as_of_ts.to_pydatetime(), cfg
+                )
+
+            if new_status == "ACTIVE":
+                return replace(
+                    raw,
+                    signal=self.locked_plan.direction,
+                    signal_status="ACTIVE",
+                    trade_plan=replace(self.locked_plan, status="ACTIVE", status_reason=expired_reason),
+                    reasons=[
+                        f"LOCKED ACTIVE {self.locked_plan.direction} signal from "
+                        f"{self.locked_plan.signal_time.strftime('%H:%M')} IST — "
+                        f"strike {self.locked_plan.strike} {self.locked_plan.option_type}, "
+                        f"entry Rs {self.locked_plan.entry_low:.2f}-{self.locked_plan.entry_high:.2f}."
+                    ],
+                )
+
+            # Transition ACTIVE -> EXPIRED
+            self.locked_status = "EXPIRED"
+            self.locked_plan = replace(self.locked_plan, status="EXPIRED", status_reason=expired_reason)
+            if self.saw_failure_since_signal:
+                self.cooldown_direction = None
+            return replace(
+                raw,
+                signal="NO TRADE",
+                signal_status="EXPIRED",
+                trade_plan=self.locked_plan,
+                reasons=[f"Previous {self.locked_plan.direction} signal EXPIRED: {expired_reason}"],
+            )
+
+        # 2) If raw emits a fresh signal, honor same-direction cooldown
+        if raw.signal in ("CALL", "PUT") and raw.trade_plan is not None:
+            if self.cooldown_direction == raw.signal:
+                expired_plan = self.locked_plan
+                return replace(
+                    raw,
+                    signal="NO TRADE",
+                    signal_status="EXPIRED" if expired_plan is not None else "NONE",
+                    trade_plan=expired_plan,
+                    reasons=[
+                        f"{raw.signal} signal suppressed: waiting for conditions to fail at least once "
+                        f"after prior {raw.signal} signal before issuing a new one."
+                    ],
+                )
+
+            # Lock this brand-new signal!
+            self.locked_plan = replace(raw.trade_plan, status="ACTIVE", status_reason="Locked at signal trigger.")
+            self.locked_status = "ACTIVE"
+            self.cooldown_direction = raw.signal
+            self.saw_failure_since_signal = False
+            return replace(
+                raw,
+                signal=raw.signal,
+                signal_status="ACTIVE",
+                trade_plan=self.locked_plan,
+            )
+
+        # 3) No fresh signal; if last locked signal is EXPIRED and still in same-day view, keep showing EXPIRED
+        if self.locked_plan is not None and self.locked_status == "EXPIRED":
+            return replace(
+                raw,
+                signal="NO TRADE",
+                signal_status="EXPIRED",
+                trade_plan=self.locked_plan,
+                reasons=[f"Prior {self.locked_plan.direction} signal EXPIRED: {self.locked_plan.status_reason}"] + raw.reasons,
+            )
+
+        return raw

@@ -25,8 +25,13 @@ from src.models import (
     StrikeMode,
     TradePlan,
 )
-from src.risk import estimate_round_trip_costs
-from src.strategy import check_exit_alert, evaluate_signal, evaluate_signal_expiry
+from src.risk import check_account_risk, estimate_round_trip_costs
+from src.strategy import (
+    SignalTracker,
+    check_exit_alert,
+    evaluate_signal_expiry,
+    filter_option_chain_by_expiry,
+)
 
 
 def _option_bar_at(
@@ -34,12 +39,16 @@ def _option_bar_at(
     ts: pd.Timestamp,
     strike: int,
     option_type: str,
+    expiry: str = "",
 ) -> pd.Series | None:
-    sub = option_chain.loc[
+    mask = (
         (option_chain["timestamp"] == ts)
         & (option_chain["strike"] == strike)
         & (option_chain["option_type"] == option_type)
-    ]
+    )
+    if expiry and "expiry" in option_chain.columns:
+        mask &= option_chain["expiry"].astype(str).str.strip() == expiry
+    sub = option_chain.loc[mask]
     if sub.empty:
         return None
     row = sub.iloc[-1]
@@ -80,6 +89,7 @@ def _close_position(
         charges_inr=charges,
         slippage_inr=slippage,
         net_pnl_inr=net_pnl,
+        expiry=pos.expiry,
     )
 
 
@@ -101,6 +111,7 @@ def trades_to_dataframe(trades: list[BacktestTrade]) -> pd.DataFrame:
     cols = [
         "trade_id",
         "symbol",
+        "expiry",
         "direction",
         "option_type",
         "strike",
@@ -132,6 +143,7 @@ def run_backtest(
     save_csv: bool = True,
     csv_output_dir: str | Path | None = None,
     replay_all_days: bool = False,
+    selected_expiry: str | None = None,
 ) -> BacktestResult:
     """Replay trading day(s) in `dataset` candle-by-candle.
 
@@ -192,8 +204,15 @@ def run_backtest(
 
         open_pos: OpenPosition | None = None
         pending_plan: TradePlan | None = None
+        tracker = SignalTracker()
+        last_queued_signal_time: object = None
         trades_today = 0
         realized_pnl_today = 0.0
+
+        # Resolve single expiry for this trading day so fills/exits never mix expiries
+        day_opt_filtered, day_expiry, _ = filter_option_chain_by_expiry(
+            dataset.option_chain, selected_expiry, trading_date
+        )
 
         for bar_ts in day_timestamps:
             ts = pd.Timestamp(bar_ts)
@@ -202,7 +221,13 @@ def run_backtest(
 
             # 1) Try to fill a pending signal from the previous closed bar at this bar's OPEN
             if open_pos is None and pending_plan is not None:
-                opt_bar = _option_bar_at(dataset.option_chain, ts, pending_plan.strike, pending_plan.option_type)
+                opt_bar = _option_bar_at(
+                    day_opt_filtered,
+                    ts,
+                    pending_plan.strike,
+                    pending_plan.option_type,
+                    expiry=pending_plan.expiry or (day_expiry or ""),
+                )
                 if opt_bar is None:
                     pending_plan = None
                 else:
@@ -211,7 +236,16 @@ def run_backtest(
                         status, _ = evaluate_signal_expiry(pending_plan, fill_open, ts.to_pydatetime(), cfg)
                     else:
                         status = "ACTIVE"
-                    if status == "ACTIVE" and ts.time() < force_exit_t:
+                    # Re-check daily loss budget right before fill
+                    budget_ok, _ = check_account_risk(
+                        ts.to_pydatetime(),
+                        trades_today=trades_today,
+                        realized_pnl_today=realized_pnl_today,
+                        open_positions=0,
+                        cfg=cfg,
+                        proposed_trade_max_loss_inr=pending_plan.risk_breakdown.total_max_loss_inr,
+                    )
+                    if status == "ACTIVE" and budget_ok and ts.time() < force_exit_t:
                         open_pos = OpenPosition(
                             symbol=pending_plan.symbol,
                             direction=pending_plan.direction,
@@ -229,6 +263,7 @@ def run_backtest(
                             signal_time=pending_plan.signal_time,
                             entry_low=pending_plan.entry_low,
                             entry_high=pending_plan.entry_high,
+                            expiry=pending_plan.expiry or (day_expiry or ""),
                         )
                         trades_today += 1
                         pending_plan = None
@@ -237,7 +272,13 @@ def run_backtest(
 
             # 2) If a position is open, check exit alerts on this closed 1m bar (and latest closed 5m bar)
             if open_pos is not None:
-                opt_bar = _option_bar_at(dataset.option_chain, ts, open_pos.strike, open_pos.option_type)
+                opt_bar = _option_bar_at(
+                    day_opt_filtered,
+                    ts,
+                    open_pos.strike,
+                    open_pos.option_type,
+                    expiry=open_pos.expiry,
+                )
                 idx_closed = filter_closed_candles(dataset.index_candles, as_of, 1)
                 fut_closed = filter_closed_candles(dataset.futures_candles, as_of, 1)
                 _, fut_5m = enrich_1m_and_5m_indicators(idx_closed, fut_closed, cfg, as_of=as_of)
@@ -258,9 +299,9 @@ def run_backtest(
                     total_realized_pnl = round(total_realized_pnl + trade.net_pnl_inr, 2)
                     open_pos = None
 
-            # 3) If flat and no pending signal, evaluate closed-candle signal at `as_of`
+            # 3) If flat and no pending signal, evaluate closed-candle signal through SignalTracker (locks first signal)
             if open_pos is None and pending_plan is None:
-                sig = evaluate_signal(
+                sig = tracker.step(
                     dataset=dataset,
                     as_of=as_of,
                     cfg=cfg,
@@ -268,10 +309,17 @@ def run_backtest(
                     trades_today=trades_today,
                     realized_pnl_today=realized_pnl_today,
                     open_positions=0,
+                    selected_expiry=selected_expiry,
                 )
-                if sig.signal in ("CALL", "PUT") and sig.trade_plan is not None:
+                if (
+                    sig.signal in ("CALL", "PUT")
+                    and sig.signal_status == "ACTIVE"
+                    and sig.trade_plan is not None
+                    and sig.trade_plan.signal_time != last_queued_signal_time
+                ):
+                    plan = sig.trade_plan
+                    last_queued_signal_time = plan.signal_time
                     if fill_mode == "signal_close":
-                        plan = sig.trade_plan
                         open_pos = OpenPosition(
                             symbol=plan.symbol,
                             direction=plan.direction,
@@ -289,10 +337,11 @@ def run_backtest(
                             signal_time=plan.signal_time,
                             entry_low=plan.entry_low,
                             entry_high=plan.entry_high,
+                            expiry=plan.expiry,
                         )
                         trades_today += 1
                     else:
-                        pending_plan = sig.trade_plan
+                        pending_plan = plan
 
             peak_equity = max(peak_equity, total_realized_pnl)
             equity_rows.append(
@@ -306,7 +355,13 @@ def run_backtest(
         # Safety close if session ended before force_exit_time while position remained open
         if open_pos is not None:
             last_ts = pd.Timestamp(day_timestamps[-1])
-            opt_bar = _option_bar_at(dataset.option_chain, last_ts, open_pos.strike, open_pos.option_type)
+            opt_bar = _option_bar_at(
+                day_opt_filtered,
+                last_ts,
+                open_pos.strike,
+                open_pos.option_type,
+                expiry=open_pos.expiry,
+            )
             exit_px = float(opt_bar["close"]) if opt_bar is not None else open_pos.entry_fill_price
             trade = _close_position(
                 trade_id=len(trades) + 1,

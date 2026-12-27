@@ -113,8 +113,8 @@ risk:
 costs:
   # Brokerage per executed order (flat fee, INR) — 2 orders per round trip (buy + sell)
   brokerage_per_order_inr: 20.0
-  # STT on sell side option premium (fraction, e.g., 0.001 = 0.1% on sell value; verify current rate)
-  stt_sell_pct: 0.001
+  # STT on sell side option premium (0.0015 = 0.15% on option sales effective 1 April 2026)
+  stt_sell_pct: 0.0015
   # Exchange transaction charges on total turnover (buy + sell value, verify current NSE/BSE rate)
   exchange_txn_pct: 0.0003503
   # SEBI turnover charges per crore (Rs 10 per crore = 0.000001)

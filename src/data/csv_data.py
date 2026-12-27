@@ -3,7 +3,7 @@
 Expected directory layout under `<csv_dir>/<symbol>/<scenario>/` (or flat `<csv_dir>/`):
     index_1m.csv   : timestamp,open,high,low,close
     futures_1m.csv : timestamp,open,high,low,close,volume
-    options_1m.csv : timestamp,strike,option_type,open,high,low,close,volume,oi
+    options_1m.csv : timestamp,expiry,strike,option_type,open,high,low,close,volume,oi
     vix_1m.csv     : timestamp,close
 """
 
@@ -20,7 +20,7 @@ from .base import DataSource
 
 INDEX_COLS = ["timestamp", "open", "high", "low", "close"]
 FUTURES_COLS = ["timestamp", "open", "high", "low", "close", "volume"]
-OPTIONS_COLS = ["timestamp", "strike", "option_type", "open", "high", "low", "close", "volume", "oi"]
+OPTIONS_COLS = ["timestamp", "expiry", "strike", "option_type", "open", "high", "low", "close", "volume", "oi"]
 VIX_COLS = ["timestamp", "close"]
 
 
@@ -112,6 +112,7 @@ class CSVData(DataSource):
 
         options_df["strike"] = options_df["strike"].astype(int)
         options_df["option_type"] = options_df["option_type"].astype(str).str.upper()
+        options_df["expiry"] = options_df["expiry"].where(options_df["expiry"].notna(), "").astype(str).str.strip()
 
         return MarketDataset(
             symbol=symbol.upper(),

@@ -25,7 +25,7 @@ class MarketDataset:
     Required DataFrame columns:
         index_candles:   timestamp, open, high, low, close
         futures_candles: timestamp, open, high, low, close, volume
-        option_chain:    timestamp, strike, option_type ('CE'|'PE'),
+        option_chain:    timestamp, expiry, strike, option_type ('CE'|'PE'),
                          open, high, low, close, volume, oi
         vix_candles:     timestamp, close
     """
@@ -98,6 +98,7 @@ class TradePlan:
     expiry_day: str
     force_exit_time: str
     signal_time: datetime
+    expiry: str = ""
     status: SignalStatus = "ACTIVE"
     status_reason: str = ""
 
@@ -127,6 +128,7 @@ class SignalResult:
     call_checks: list[CheckResult]
     put_checks: list[CheckResult]
     trade_plan: TradePlan | None
+    selected_expiry: str | None = None
     oi_volume_clues: dict[str, object] = field(default_factory=dict)
     snapshot: dict[str, object] = field(default_factory=dict)
 
@@ -151,6 +153,7 @@ class OpenPosition:
     signal_time: datetime
     entry_low: float
     entry_high: float
+    expiry: str = ""
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,7 @@ class BacktestTrade:
     charges_inr: float
     slippage_inr: float
     net_pnl_inr: float
+    expiry: str = ""
 
 
 @dataclass(frozen=True)

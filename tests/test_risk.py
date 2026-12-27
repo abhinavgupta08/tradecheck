@@ -73,3 +73,38 @@ def test_account_risk_daily_loss_max_trades_and_open_position():
 
     ok_dl, r_dl = check_account_risk(t, 2, -2000.0, 0, cfg)
     assert not ok_dl and any("daily loss" in r.lower() for r in r_dl)
+
+
+def test_stt_sell_pct_is_0_15_percent_and_applied_on_sell_side():
+    cfg = load_config()
+    assert cfg["costs"]["stt_sell_pct"] == 0.0015
+
+    # Compare 0.15% STT vs old 0.10% STT on exact sell value
+    qty = 65
+    entry_px, exit_px = 100.0, 120.0
+    charges_new, _ = estimate_round_trip_costs(entry_px, exit_px, qty, cfg)
+
+    old_cfg = load_config()
+    old_cfg["costs"]["stt_sell_pct"] = 0.001
+    charges_old, _ = estimate_round_trip_costs(entry_px, exit_px, qty, old_cfg)
+
+    expected_diff = round((0.0015 - 0.001) * (exit_px * qty), 2)
+    assert round(charges_new - charges_old, 2) == expected_diff
+
+
+def test_daily_loss_plus_proposed_trade_exceeds_limit_blocked():
+    cfg = load_config()
+    t = datetime(2026, 12, 24, 10, 0, tzinfo=IST)
+
+    # After losing Rs 1,990, a Rs 850 trade would project Rs 2,840 > Rs 2,000 -> BLOCKED
+    ok_1990, r_1990 = check_account_risk(t, 2, -1990.0, 0, cfg, proposed_trade_max_loss_inr=850.0)
+    assert not ok_1990
+    assert any("projected daily loss" in r.lower() for r in r_1990)
+
+    # After losing Rs 1,200, a Rs 900 trade projects Rs 2,100 > Rs 2,000 -> BLOCKED
+    ok_1200, _ = check_account_risk(t, 1, -1200.0, 0, cfg, proposed_trade_max_loss_inr=900.0)
+    assert not ok_1200
+
+    # After losing Rs 1,000, a Rs 900 trade projects Rs 1,900 <= Rs 2,000 -> ALLOWED
+    ok_1000, _ = check_account_risk(t, 1, -1000.0, 0, cfg, proposed_trade_max_loss_inr=900.0)
+    assert ok_1000

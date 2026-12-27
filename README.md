@@ -79,7 +79,7 @@ Place four CSV files under `data/csv/<SYMBOL>/<SCENARIO>/` (for example `data/cs
 |---|---|
 | `index_1m.csv` | `timestamp,open,high,low,close` |
 | `futures_1m.csv` | `timestamp,open,high,low,close,volume` |
-| `options_1m.csv` | `timestamp,strike,option_type,open,high,low,close,volume,oi` |
+| `options_1m.csv` | `timestamp,expiry,strike,option_type,open,high,low,close,volume,oi` |
 | `vix_1m.csv` | `timestamp,close` |
 
 Notes:

@@ -193,22 +193,30 @@ def build_oi_clues_chart(
     atm_strike: int | None,
     strike_step: int,
     lookback_minutes: int,
+    selected_expiry: str | None = None,
 ) -> go.Figure:
-    """Bar chart of OI change over the last N minutes across strikes near ATM."""
+    """Bar chart of OI change over the last N minutes across strikes near ATM (single expiry only)."""
     fig = go.Figure()
     if option_chain_closed.empty or atm_strike is None:
         fig.update_layout(height=340, template="plotly_white", title="OI and Volume Clues — Data Unavailable")
         return fig
 
-    latest_ts = option_chain_closed["timestamp"].max()
+    opt = option_chain_closed
+    if selected_expiry and "expiry" in opt.columns:
+        opt = opt.loc[opt["expiry"].astype(str).str.strip() == selected_expiry]
+    if opt.empty:
+        fig.update_layout(height=340, template="plotly_white", title="OI and Volume Clues — Selected Expiry Missing")
+        return fig
+
+    latest_ts = opt["timestamp"].max()
     prev_ts = latest_ts - pd.Timedelta(minutes=lookback_minutes)
     strikes = [atm_strike + k * strike_step for k in range(-3, 4)]
 
-    now_df = option_chain_closed.loc[
-        (option_chain_closed["timestamp"] == latest_ts) & (option_chain_closed["strike"].isin(strikes))
+    now_df = opt.loc[
+        (opt["timestamp"] == latest_ts) & (opt["strike"].isin(strikes))
     ][["strike", "option_type", "oi"]].rename(columns={"oi": "oi_now"})
-    prev_df = option_chain_closed.loc[
-        (option_chain_closed["timestamp"] == prev_ts) & (option_chain_closed["strike"].isin(strikes))
+    prev_df = opt.loc[
+        (opt["timestamp"] == prev_ts) & (opt["strike"].isin(strikes))
     ][["strike", "option_type", "oi"]].rename(columns={"oi": "oi_prev"})
 
     merged = now_df.merge(prev_df, on=["strike", "option_type"], how="inner")

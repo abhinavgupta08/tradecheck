@@ -21,7 +21,12 @@ from src.data import SCENARIOS, CSVData, SampleData
 from src.indicators import enrich_1m_and_5m_indicators, filter_closed_candles
 from src.models import OpenPosition
 from src.risk import estimate_round_trip_costs
-from src.strategy import check_exit_alert, evaluate_signal
+from src.strategy import (
+    SignalTracker,
+    check_exit_alert,
+    filter_option_chain_by_expiry,
+    list_available_expiries,
+)
 
 st.set_page_config(
     page_title="TradeCheck — NIFTY & SENSEX Signal Analysis",
@@ -50,10 +55,76 @@ def _run_cached_backtest(
     csv_dir: str,
     strike_mode: str,
     replay_all_days: bool,
+    selected_expiry: str | None,
     cfg: dict,
 ):
     ds = _load_dataset(source_choice, symbol, scenario, csv_dir, cfg)
-    return run_backtest(ds, cfg, strike_mode=strike_mode, save_csv=True, replay_all_days=replay_all_days)
+    return run_backtest(
+        ds,
+        cfg,
+        strike_mode=strike_mode,
+        save_csv=True,
+        replay_all_days=replay_all_days,
+        selected_expiry=selected_expiry,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _evaluate_locked_signal_at(
+    source_choice: str,
+    symbol: str,
+    scenario: str,
+    csv_dir: str,
+    strike_mode: str,
+    selected_expiry: str | None,
+    trades_today: int,
+    realized_pnl_today: float,
+    open_positions: int,
+    as_of_iso: str,
+    cfg: dict,
+):
+    """Replay session closed candles from entry_start up to `as_of_iso` through SignalTracker."""
+    ds = _load_dataset(source_choice, symbol, scenario, csv_dir, cfg)
+    as_of_ts = pd.Timestamp(as_of_iso)
+    trading_date = as_of_ts.date()
+    entry_start_t = pd.Timestamp(cfg["session"]["entry_start"]).time()
+
+    bar_starts = sorted(
+        ds.index_candles.loc[
+            (ds.index_candles["timestamp"].dt.date == trading_date)
+            & (ds.index_candles["timestamp"].dt.time >= entry_start_t)
+            & (ds.index_candles["timestamp"] < as_of_ts),
+            "timestamp",
+        ].unique()
+    )
+
+    tracker = SignalTracker()
+    last_res = None
+    for b_ts in bar_starts:
+        step_as_of = pd.Timestamp(b_ts) + pd.Timedelta(minutes=1)
+        last_res = tracker.step(
+            dataset=ds,
+            as_of=step_as_of,
+            cfg=cfg,
+            strike_mode=strike_mode,
+            trades_today=trades_today,
+            realized_pnl_today=realized_pnl_today,
+            open_positions=open_positions,
+            selected_expiry=selected_expiry,
+        )
+
+    if last_res is None:
+        return tracker.step(
+            dataset=ds,
+            as_of=as_of_ts,
+            cfg=cfg,
+            strike_mode=strike_mode,
+            trades_today=trades_today,
+            realized_pnl_today=realized_pnl_today,
+            open_positions=open_positions,
+            selected_expiry=selected_expiry,
+        )
+    return last_res
 
 
 def _checks_dataframe(checks) -> pd.DataFrame:
@@ -195,15 +266,35 @@ def main() -> None:
     )
     as_of_ts = eval_times[time_labels.index(selected_label)]
 
-    # Evaluate signal strictly on closed candles
-    result = evaluate_signal(
-        dataset=dataset,
-        as_of=as_of_ts,
-        cfg=cfg,
+    # Resolve available option expiries for the selected dataset (never mix expiries)
+    available_expiries = list_available_expiries(dataset.option_chain)
+    with st.sidebar:
+        st.divider()
+        st.subheader("Option Expiry")
+        if available_expiries:
+            selected_expiry = st.selectbox(
+                "Contract Expiry",
+                available_expiries,
+                index=0,
+                help="Only this expiry is used for checks, charts, exit alerts, and backtesting.",
+            )
+        else:
+            selected_expiry = None
+            st.error("No valid `expiry` column/values found — NO TRADE.")
+
+    # Evaluate locked signal strictly on closed candles up to `as_of_ts`
+    result = _evaluate_locked_signal_at(
+        source_choice=source_choice,
+        symbol=symbol,
+        scenario=scenario,
+        csv_dir=csv_dir,
         strike_mode=strike_mode,
+        selected_expiry=selected_expiry,
         trades_today=int(trades_today),
         realized_pnl_today=float(realized_pnl_today),
         open_positions=int(open_positions),
+        as_of_iso=as_of_ts.isoformat(),
+        cfg=cfg,
     )
 
     tab_signal, tab_charts, tab_exits, tab_backtest = st.tabs(
@@ -212,10 +303,18 @@ def main() -> None:
 
     # ---------------- TAB 1: SIGNAL & CHECKS ----------------
     with tab_signal:
+        status_badge = result.signal_status
         if result.signal == "CALL":
-            st.success(f"## SIGNAL: BUY CALL  ({result.symbol} — {selected_label} IST)")
+            st.success(f"## SIGNAL: BUY CALL  •  STATUS: `{status_badge}`  ({result.symbol} — {selected_label} IST)")
+            st.caption(" • ".join(result.reasons))
         elif result.signal == "PUT":
-            st.error(f"## SIGNAL: BUY PUT  ({result.symbol} — {selected_label} IST)")
+            st.error(f"## SIGNAL: BUY PUT  •  STATUS: `{status_badge}`  ({result.symbol} — {selected_label} IST)")
+            st.caption(" • ".join(result.reasons))
+        elif status_badge == "EXPIRED":
+            st.warning(
+                f"## SIGNAL: NO TRADE  •  PRIOR SIGNAL: `EXPIRED`  ({result.symbol} — {selected_label} IST)\n\n"
+                + "\n".join(f"- {r}" for r in result.reasons)
+            )
         else:
             st.markdown(
                 f"""
@@ -263,16 +362,21 @@ def main() -> None:
             p5.metric("Lots (Qty)", f"{plan.lots} ({plan.quantity})")
 
             st.caption(
-                f"Signal status: **{plan.status}** • Max loss worst-case: **Rs {rb.total_max_loss_inr:,.2f}** "
+                f"Signal status: **{plan.status}** • Locked at: **{plan.signal_time.strftime('%H:%M')} IST** • "
+                f"Expiry: **{plan.expiry or selected_expiry or 'MISSING'}** ({plan.expiry_day} — *verify*) • "
+                f"Max loss worst-case: **Rs {rb.total_max_loss_inr:,.2f}** "
                 f"(Stop Rs {rb.raw_stop_loss_inr:,.2f} + Charges Rs {rb.estimated_charges_inr:,.2f} + "
                 f"Slippage Rs {rb.estimated_slippage_inr:,.2f}) vs Limit Rs {rb.max_loss_limit_inr:,.2f} • "
-                f"Expiry day: **{plan.expiry_day}** *(verify)* • Exit all by **{plan.force_exit_time} IST**"
+                f"Exit all by **{plan.force_exit_time} IST**"
             )
-            st.info(
-                "Note: Signal expires automatically if option price moves beyond the entry range "
-                f"or after {cfg['trade_plan']['signal_validity_minutes']} minutes. "
-                "Exit alerts trigger on Stop, Target, closed 5m EMA reversal, or 15:10 IST time exit."
-            )
+            if plan.status == "EXPIRED":
+                st.warning(f"**Locked signal EXPIRED:** {plan.status_reason}")
+            else:
+                st.info(
+                    "Note: First signal stays locked (same strike, entry range, and signal time) until it expires "
+                    f"beyond the entry range or after {cfg['trade_plan']['signal_validity_minutes']} minutes. "
+                    "A new signal in the same direction is suppressed until conditions fail at least once."
+                )
         else:
             st.info("No active trade plan because signal is **NO TRADE**. No win probability is shown here.")
 
@@ -367,6 +471,7 @@ def main() -> None:
             atm_strike=clues.get("atm_strike"),
             strike_step=int(inst_cfg["strike_step"]),
             lookback_minutes=int(cfg["strategy"]["oi_lookback_minutes"]),
+            selected_expiry=selected_expiry,
         )
         st.plotly_chart(fig_oi, use_container_width=True)
 
@@ -380,9 +485,14 @@ def main() -> None:
 
         idx_closed_ex = filter_closed_candles(dataset.index_candles, as_of_ts, 1)
         fut_raw_ex = filter_closed_candles(dataset.futures_candles, as_of_ts, 1)
-        opt_closed_ex = filter_closed_candles(dataset.option_chain, as_of_ts, 1)
+        opt_closed_ex_all = filter_closed_candles(dataset.option_chain, as_of_ts, 1)
+        opt_closed_ex, ex_active_expiry, ex_expiry_err = filter_option_chain_by_expiry(
+            opt_closed_ex_all, selected_expiry, trading_date
+        )
         _, fut_5m_ex = enrich_1m_and_5m_indicators(idx_closed_ex, fut_raw_ex, cfg, as_of=as_of_ts)
 
+        if ex_expiry_err is not None:
+            st.error(f"NO TRADE — {ex_expiry_err}")
         available_strikes = sorted(opt_closed_ex["strike"].unique().tolist()) if not opt_closed_ex.empty else []
         if not available_strikes:
             st.warning("No closed option chain candles available up to the selected evaluation time.")
@@ -438,6 +548,7 @@ def main() -> None:
                 signal_time=ex_entry_ts.to_pydatetime(),
                 entry_low=round(ex_entry_px * (1 - float(cfg["trade_plan"]["entry_range_below_pct"])), 2),
                 entry_high=round(ex_entry_px * (1 + float(cfg["trade_plan"]["entry_range_above_pct"])), 2),
+                expiry=ex_active_expiry or "",
             )
 
             # Check closed option bars strictly from entry_ts up to as_of_ts
@@ -498,7 +609,9 @@ def main() -> None:
             "Replay all trading days after first warmup day (for multi-day CSV datasets)",
             value=False,
         )
-        bt = _run_cached_backtest(source_choice, symbol, scenario, csv_dir, strike_mode, replay_all_days, cfg)
+        bt = _run_cached_backtest(
+            source_choice, symbol, scenario, csv_dir, strike_mode, replay_all_days, selected_expiry, cfg
+        )
         if bt.is_synthetic:
             st.warning("Backtest results below are measured on **SYNTHETIC** sample data and do not reflect live market performance.")
 

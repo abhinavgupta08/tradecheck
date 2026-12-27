@@ -10,7 +10,7 @@ import pytest
 
 from src.config import load_config
 from src.data import SampleData
-from src.strategy import evaluate_signal, evaluate_signal_expiry, select_strikes
+from src.strategy import SignalTracker, evaluate_signal, evaluate_signal_expiry, select_strikes
 
 
 def _find_signal_time(dataset, cfg, target_signal: str, strike_mode: str = "ATM") -> pd.Timestamp | None:
@@ -190,3 +190,126 @@ def test_signal_expiry_beyond_entry_range():
     assert status_ok == "ACTIVE"
     assert status_hi == "EXPIRED"
     assert status_lo == "EXPIRED"
+
+
+def test_realized_loss_1990_blocks_signal_in_strategy():
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    hit = _find_signal_time(ds, cfg, "CALL")
+    assert hit is not None
+    # Losing Rs 1,990 already leaves only Rs 10 remaining daily budget -> Check 9 MUST block!
+    res = evaluate_signal(ds, hit, cfg, realized_pnl_today=-1990.0)
+    assert res.signal == "NO TRADE"
+    assert res.call_checks[8].passed is False
+    assert "projected daily loss" in res.call_checks[8].detail.lower()
+
+
+def test_signal_tracker_locks_first_signal_and_suppresses_until_failure():
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    hit = _find_signal_time(ds, cfg, "CALL")
+    assert hit is not None
+
+    tracker = SignalTracker()
+    # 1) First valid bar locks the CALL signal
+    r0 = tracker.step(ds, hit, cfg)
+    assert r0.signal == "CALL"
+    assert r0.signal_status == "ACTIVE"
+    locked_plan = r0.trade_plan
+    assert locked_plan is not None
+
+    # Hold the locked strike's option close inside [entry_low, entry_high] on t1 so we test ACTIVE freeze
+    t1 = hit + pd.Timedelta(minutes=1)
+    bar_t1 = t1 - pd.Timedelta(minutes=1)
+    opt_hold = ds.option_chain.copy()
+    m_t1 = (
+        (opt_hold["timestamp"] == bar_t1)
+        & (opt_hold["strike"] == locked_plan.strike)
+        & (opt_hold["option_type"] == locked_plan.option_type)
+    )
+    # Keep slightly above signal close but within entry_high so raw check 6 stays true & signal remains ACTIVE
+    opt_hold.loc[m_t1, "close"] = round(min(locked_plan.entry_high - 0.10, locked_plan.signal_option_close + 0.25), 2)
+    ds_hold = replace(ds, option_chain=opt_hold)
+
+    # 2) Next bar: strike, entry range, and signal time remain FROZEN
+    r1 = tracker.step(ds_hold, t1, cfg)
+    assert r1.signal == "CALL"
+    assert r1.signal_status == "ACTIVE"
+    assert r1.trade_plan.strike == locked_plan.strike
+    assert r1.trade_plan.entry_low == locked_plan.entry_low
+    assert r1.trade_plan.entry_high == locked_plan.entry_high
+    assert r1.trade_plan.signal_time == locked_plan.signal_time
+
+    # 3) On t2, option close moves above entry_high while raw conditions stay TRUE -> EXPIRED, no chasing!
+    t2 = hit + pd.Timedelta(minutes=2)
+    bar_t2 = t2 - pd.Timedelta(minutes=1)
+    opt_break = opt_hold.copy()
+    m_t2 = (
+        (opt_break["timestamp"] == bar_t2)
+        & (opt_break["strike"] == locked_plan.strike)
+        & (opt_break["option_type"] == locked_plan.option_type)
+    )
+    opt_break.loc[m_t2, "close"] = round(locked_plan.entry_high + 1.5, 2)
+    ds_break = replace(ds, option_chain=opt_break)
+
+    r_exp = tracker.step(ds_break, t2, cfg)
+    assert r_exp.signal == "NO TRADE"
+    assert r_exp.signal_status == "EXPIRED"
+    assert r_exp.trade_plan is not None
+    assert r_exp.trade_plan.signal_time == locked_plan.signal_time
+
+    # 4) Next bar with raw CALL conditions STILL TRUE -> suppressed (cooldown until conditions fail once!)
+    t3 = hit + pd.Timedelta(minutes=3)
+    raw_t3 = evaluate_signal(ds_break, t3, cfg)
+    assert raw_t3.signal == "CALL"  # confirm raw truly passes here
+    r_sup = tracker.step(ds_break, t3, cfg)
+    assert r_sup.signal == "NO TRADE"
+    assert r_sup.signal_status == "EXPIRED"
+
+    # 5) Inject ONE failure bar (high VIX), which clears cooldown
+    t4 = hit + pd.Timedelta(minutes=4)
+    vix_fail = ds_break.vix_candles.copy()
+    vix_fail.loc[vix_fail["timestamp"] == (t4 - pd.Timedelta(minutes=1)), "close"] = 30.0
+    r_fail = tracker.step(replace(ds_break, vix_candles=vix_fail), t4, cfg)
+    assert r_fail.signal == "NO TRADE"
+    assert tracker.cooldown_direction is None
+
+
+def test_missing_expiry_column_or_selected_expiry_forces_no_trade():
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    hit = _find_signal_time(ds, cfg, "CALL")
+    assert hit is not None
+
+    # Drop expiry column completely -> NO TRADE
+    no_exp_df = ds.option_chain.drop(columns=["expiry"])
+    res_col = evaluate_signal(replace(ds, option_chain=no_exp_df), hit, cfg)
+    assert res_col.signal == "NO TRADE"
+    assert any("expiry" in m.lower() for m in res_col.data_issues)
+
+    # Ask for an expiry not present in the option chain -> NO TRADE
+    res_miss = evaluate_signal(ds, hit, cfg, selected_expiry="2099-01-01")
+    assert res_miss.signal == "NO TRADE"
+    assert any("2099-01-01" in m for m in res_miss.data_issues)
+
+
+def test_multiple_expiries_are_never_mixed():
+    cfg = load_config()
+    ds = SampleData().load_dataset("NIFTY", "call_signal", cfg)
+    hit = _find_signal_time(ds, cfg, "CALL")
+    assert hit is not None
+    near_exp = sorted(ds.option_chain["expiry"].unique())[0]
+
+    # Add a second far-week expiry with wildly different premiums & OI
+    far_opt = ds.option_chain.copy()
+    far_opt["expiry"] = "2099-12-31"
+    far_opt["close"] = far_opt["close"] + 500.0
+    far_opt["oi"] = 1.0
+    mixed_ds = replace(ds, option_chain=pd.concat([ds.option_chain, far_opt], ignore_index=True))
+
+    base = evaluate_signal(ds, hit, cfg, selected_expiry=near_exp)
+    filtered = evaluate_signal(mixed_ds, hit, cfg, selected_expiry=near_exp)
+    assert filtered.signal == base.signal == "CALL"
+    assert filtered.selected_expiry == near_exp
+    assert filtered.trade_plan.expiry == near_exp
+    assert filtered.trade_plan.signal_option_close == base.trade_plan.signal_option_close

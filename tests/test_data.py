@@ -23,6 +23,8 @@ def test_sample_data_has_all_required_scenarios_and_is_synthetic():
     assert not ds.futures_candles.empty
     assert not ds.option_chain.empty
     assert not ds.vix_candles.empty
+    assert "expiry" in ds.option_chain.columns
+    assert (ds.option_chain["expiry"].astype(str).str.strip() != "").all()
     assert "volume" in ds.futures_candles.columns
     assert "volume" not in ds.index_candles.columns
 
